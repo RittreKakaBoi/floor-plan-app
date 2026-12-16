@@ -8,11 +8,19 @@ import {
 import { CanvasHud } from './components/CanvasHud';
 import { LeftToolbar } from './components/LeftToolbar';
 import { RightPropertiesPanel } from './components/RightPropertiesPanel';
+import { RotateControlBar, type RotationSnapStep } from './components/RotateControlBar';
 import { TopBar } from './components/TopBar';
 import { useFloorPlanStore } from './hooks/useFloorPlanStore';
 import type { GeneratedBlockSpec, LotBoundaryItem, Point2D } from './types/floorplan';
 import { generateBlockFromPrompt } from './utils/blockGenerator';
-import { computePolygonArea, createId, formatArea } from './utils/geometry';
+import {
+  computePolygonArea,
+  createId,
+  formatArea,
+  getWallLength,
+  normalizeAngle,
+  updateWallByLengthAndAngle,
+} from './utils/geometry';
 import { downloadJsonFile, parseAndValidateFloorPlan } from './utils/serialization';
 
 interface ToastState {
@@ -67,6 +75,8 @@ export function App() {
   const [pendingGeneratedBlock, setPendingGeneratedBlock] = useState<GeneratedBlockSpec | null>(
     null
   );
+  const [isRotateBarOpen, setIsRotateBarOpen] = useState(false);
+  const [rotationSnapStep, setRotationSnapStep] = useState<RotationSnapStep>(15);
   const [bearingModal, setBearingModal] = useState<BearingModalState>({
     open: false,
     editingLot: null,
@@ -86,6 +96,43 @@ export function App() {
       setTool(tool);
     },
     [setTool]
+  );
+
+  const handleRotateSelectedByDelta = useCallback(
+    (deltaDeg: number) => {
+      if (selectedIds.length === 0 || !Number.isFinite(deltaDeg) || deltaDeg === 0) return;
+      rotateItems(selectedIds, deltaDeg);
+      const sign = deltaDeg > 0 ? '+' : '';
+      showToast(
+        'success',
+        `Rotated ${selectedIds.length > 1 ? `${selectedIds.length} objects` : 'object'} by ${sign}${deltaDeg}°`
+      );
+    },
+    [rotateItems, selectedIds, showToast]
+  );
+
+  const handleSetSelectedAbsoluteAngle = useCallback(
+    (targetDeg: number) => {
+      if (selectedItems.length !== 1) return;
+      const target = selectedItems[0];
+      const normalized = normalizeAngle(targetDeg);
+      updateItemCommit(target.id, (prev) => {
+        if (prev.type === 'wall') {
+          return updateWallByLengthAndAngle(prev, getWallLength(prev), normalized);
+        }
+        if (
+          prev.type === 'door' ||
+          prev.type === 'window' ||
+          prev.type === 'furniture' ||
+          prev.type === 'room-label'
+        ) {
+          return { ...prev, rotation: normalized };
+        }
+        return prev;
+      });
+      showToast('success', `Set rotation to ${normalized}°`);
+    },
+    [selectedItems, showToast, updateItemCommit]
   );
 
   const handleGenerateBlock = useCallback(
@@ -212,6 +259,12 @@ export function App() {
         }
       }
 
+      if (e.key === 'Escape' && isRotateBarOpen) {
+        e.preventDefault();
+        setIsRotateBarOpen(false);
+        return;
+      }
+
       if (isEditingInput) return;
 
       if (e.key === 'Escape') {
@@ -304,6 +357,7 @@ export function App() {
     deleteItems,
     duplicateItems,
     handleSelectTool,
+    isRotateBarOpen,
     redo,
     rotateItems,
     selectAll,
@@ -377,12 +431,15 @@ export function App() {
         planName={state.planName}
         canUndo={canUndo}
         canRedo={canRedo}
+        hasSelection={selectedIds.length > 0}
+        isRotateBarOpen={isRotateBarOpen}
         snapToGrid={state.snapToGrid}
         objectSnap={state.objectSnap}
         showDimensions={state.showDimensions}
         onPlanNameChange={setPlanName}
         onUndo={undo}
         onRedo={redo}
+        onToggleRotateBar={() => setIsRotateBarOpen((prev) => !prev)}
         onToggleSnap={toggleSnap}
         onToggleObjectSnap={toggleObjectSnap}
         onToggleDimensions={toggleDimensions}
@@ -411,6 +468,7 @@ export function App() {
             snapToGrid={state.snapToGrid}
             objectSnap={state.objectSnap}
             showDimensions={state.showDimensions}
+            rotationSnapStep={rotationSnapStep}
             onSelectItems={selectItems}
             onToggleSelectItem={toggleSelectItem}
             onAddSelectItems={addSelectItems}
@@ -424,6 +482,17 @@ export function App() {
             onRequestLabelEdit={handleRequestLabelEdit}
             onSetTool={handleSelectTool}
           />
+
+          {isRotateBarOpen && selectedItems.length > 0 && (
+            <RotateControlBar
+              selectedItems={selectedItems}
+              rotationSnapStep={rotationSnapStep}
+              onChangeRotationSnapStep={setRotationSnapStep}
+              onRotateByDelta={handleRotateSelectedByDelta}
+              onSetAbsoluteAngle={handleSetSelectedAbsoluteAngle}
+              onClose={() => setIsRotateBarOpen(false)}
+            />
+          )}
 
           <CanvasHud
             scale={scale}
@@ -439,7 +508,7 @@ export function App() {
           {toast && (
             <div
               role="status"
-              className={`absolute top-16 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium shadow-md border transition-all ${
+              className={`pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium shadow-md border transition-all ${
                 toast.kind === 'success'
                   ? 'bg-slate-900 text-white border-slate-800'
                   : 'bg-red-50 text-red-800 border-red-200'

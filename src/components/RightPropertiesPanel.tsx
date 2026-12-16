@@ -36,6 +36,7 @@ import {
   getWallLength,
   normalizeAngle,
   roundToPrecision,
+  snapAngleToStep,
   updatePolygonEdgeLength,
   updateWallByLengthAndAngle,
 } from '../utils/geometry';
@@ -152,9 +153,50 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
   const [nextCornerAngle, setNextCornerAngle] = useState(0);
   const [moveOffsetX, setMoveOffsetX] = useState(0);
   const [moveOffsetY, setMoveOffsetY] = useState(0);
+  const [customRotateDeg, setCustomRotateDeg] = useState(45);
 
   const selectedItem = selectedItems.length === 1 ? selectedItems[0] : null;
   const selectedIds = selectedItems.map((i) => i.id);
+
+  const renderCustomAngleRotateRow = (targetIds: string[], inputId: string) => (
+    <div className="flex items-center gap-1 pt-1">
+      <div className="relative flex-1 flex items-center">
+        <input
+          id={inputId}
+          type="number"
+          step="any"
+          value={Number.isFinite(customRotateDeg) ? customRotateDeg : 0}
+          onChange={(e) => {
+            const parsed = parseFloat(e.target.value);
+            if (Number.isFinite(parsed)) setCustomRotateDeg(parsed);
+          }}
+          aria-label="Rotate by specific angle in degrees"
+          className="w-full rounded-md border border-slate-200 bg-slate-50/70 focus:bg-white focus:border-blue-500 pl-2 pr-5 py-1 text-xs font-mono tabular-nums text-slate-900 outline-none"
+        />
+        <span className="absolute right-2 text-[10px] font-mono text-slate-400 pointer-events-none">
+          °
+        </span>
+      </div>
+      <button
+        type="button"
+        title="Rotate Counter-Clockwise by angle"
+        disabled={!Number.isFinite(customRotateDeg) || customRotateDeg === 0}
+        onClick={() => onRotateItems(targetIds, -Math.abs(customRotateDeg))}
+        className="px-2 py-1 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[11px] font-mono font-semibold text-slate-700 disabled:opacity-40 cursor-pointer"
+      >
+        −
+      </button>
+      <button
+        type="button"
+        title="Rotate Clockwise by angle"
+        disabled={!Number.isFinite(customRotateDeg) || customRotateDeg === 0}
+        onClick={() => onRotateItems(targetIds, Math.abs(customRotateDeg))}
+        className="px-2.5 py-1 rounded-md bg-blue-700 hover:bg-blue-800 text-[11px] font-semibold text-white disabled:opacity-40 cursor-pointer"
+      >
+        Rotate
+      </button>
+    </div>
+  );
 
   // Multi-Selection Group Inspector
   if (selectedItems.length > 1) {
@@ -318,18 +360,19 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
             <h3 className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
               Rotate Group Around Center
             </h3>
-            <div className="grid grid-cols-4 gap-1">
-              {[-90, -15, 15, 90].map((delta) => (
+            <div className="grid grid-cols-3 gap-1">
+              {[-90, -45, -15, 15, 45, 90].map((delta) => (
                 <button
                   key={delta}
                   type="button"
                   onClick={() => onRotateItems(selectedIds, delta)}
-                  className="py-1 rounded text-[11px] font-mono font-medium border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer"
+                  className="py-1 rounded text-[11px] font-mono font-medium border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 text-slate-700 cursor-pointer transition-colors"
                 >
                   {delta > 0 ? `+${delta}°` : `${delta}°`}
                 </button>
               ))}
             </div>
+            {renderCustomAngleRotateRow(selectedIds, 'prop-group-rotate-angle')}
           </section>
 
           {/* Selected Objects List */}
@@ -551,11 +594,22 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
 
   const renderRotationControls = (currentDeg: number, onSetAngle: (deg: number) => void) => (
     <section className="space-y-2.5 pt-3 border-t border-slate-100">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <h3 className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Rotation</h3>
-        <span className="text-[11px] font-mono tabular-nums font-semibold text-slate-700">
-          {Math.round(normalizeAngle(currentDeg))}°
-        </span>
+        <div className="flex items-center gap-1.5">
+          <button
+            id="btn-prop-snap-15"
+            type="button"
+            title="Quick-snap current angle to nearest 15°"
+            onClick={() => onSetAngle(snapAngleToStep(currentDeg, 15))}
+            className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-1.5 py-0.5 rounded cursor-pointer transition-colors"
+          >
+            Snap 15°
+          </button>
+          <span className="text-[11px] font-mono tabular-nums font-semibold text-slate-700">
+            {roundToPrecision(normalizeAngle(currentDeg), 1)}°
+          </span>
+        </div>
       </div>
 
       <input
@@ -569,8 +623,8 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
         className="w-full accent-blue-700 cursor-pointer"
       />
 
-      <div className="grid grid-cols-4 gap-1">
-        {[0, 90, 180, 270].map((deg) => (
+      <div className="grid grid-cols-3 gap-1">
+        {[0, 45, 90, 135, 180, 270].map((deg) => (
           <button
             key={deg}
             type="button"
@@ -596,6 +650,13 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
         step={5}
         onChange={(val) => onSetAngle(normalizeAngle(val))}
       />
+
+      {selectedItem && (
+        <div className="space-y-1">
+          <span className="text-[11px] font-medium text-slate-500">Rotate by Angle</span>
+          {renderCustomAngleRotateRow([selectedItem.id], 'prop-rotate-by-input')}
+        </div>
+      )}
     </section>
   );
 
@@ -948,18 +1009,19 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
                 <h3 className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
                   Rotate Lot
                 </h3>
-                <div className="grid grid-cols-4 gap-1">
-                  {[-90, -15, 15, 90].map((delta) => (
+                <div className="grid grid-cols-3 gap-1">
+                  {[-90, -45, -15, 15, 45, 90].map((delta) => (
                     <button
                       key={delta}
                       type="button"
                       onClick={() => onRotateItems([lot.id], delta)}
-                      className="py-1 rounded text-[11px] font-mono font-medium border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer"
+                      className="py-1 rounded text-[11px] font-mono font-medium border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 text-slate-700 cursor-pointer transition-colors"
                     >
                       {delta > 0 ? `+${delta}°` : `${delta}°`}
                     </button>
                   ))}
                 </div>
+                {renderCustomAngleRotateRow([lot.id], 'prop-lot-rotate-angle')}
               </section>
             </>
           );

@@ -8,13 +8,16 @@ import {
   constrainWallAngle,
   findNearestWallEndpoint,
   getHostWallEndDimensions,
+  getItemPrimaryAngleDeg,
   getItemsInMarquee,
+  getRotationSnapArray,
   getWallAngleDeg,
   getWallLength,
   resolveDraftEndpoint,
   resolveSmartSnap,
   rotateFloorPlanItemsAroundCenter,
   rotatePolygon,
+  snapAngleToStep,
   snapPointToGrid,
   snapPointToNearestWall,
   snapValue,
@@ -335,5 +338,34 @@ describe('geometry utilities', () => {
     expect(startDims[0].lengthMeters).toBe(2);
     expect(startDims[1].lengthMeters).toBe(4);
     expect(getHostWallEndDimensions({ x: 0, y: 0 }, walls)).toEqual([]);
+  });
+
+  it('snaps rotation angles to configurable quick-snap increments and rotates by specific angles', () => {
+    expect(snapAngleToStep(37.4, 15)).toBe(30);
+    expect(snapAngleToStep(38.1, 15)).toBe(45);
+    expect(snapAngleToStep(355, 15)).toBe(0);
+    expect(snapAngleToStep(62, 45)).toBe(45);
+    expect(snapAngleToStep(68, 45)).toBe(90);
+    expect(snapAngleToStep(37.4, 0)).toBe(37.4);
+
+    expect(getRotationSnapArray(90)).toEqual([0, 90, 180, 270]);
+    expect(getRotationSnapArray(45)).toHaveLength(8);
+    expect(getRotationSnapArray(15)).toHaveLength(24);
+    expect(getRotationSnapArray(0)).toEqual([]);
+
+    const table: FloorPlanItem = {
+      id: 't1',
+      type: 'furniture',
+      kind: 'table',
+      x: 4,
+      y: 3,
+      width: 1.6,
+      height: 1.0,
+      rotation: 0,
+      label: 'Dining Table',
+    };
+    const rotated = rotateFloorPlanItemsAroundCenter([table], ['t1'], 37.5);
+    expect(getItemPrimaryAngleDeg(rotated[0])).toBe(37.5);
+    expect(snapAngleToStep(getItemPrimaryAngleDeg(rotated[0])!, 15)).toBe(45);
   });
 });

@@ -42,6 +42,46 @@ export function normalizeAngle(deg: number): number {
   return roundToPrecision(wrapped, 1);
 }
 
+/**
+ * Snaps an angle in degrees to the nearest multiple of `stepDeg` (e.g. 15°, 30°, 45°, 90°).
+ * When `stepDeg <= 0`, returns the normalized angle untouched.
+ */
+export function snapAngleToStep(deg: number, stepDeg: number): number {
+  if (!Number.isFinite(stepDeg) || stepDeg <= 0) {
+    return normalizeAngle(deg);
+  }
+  return normalizeAngle(Math.round(deg / stepDeg) * stepDeg);
+}
+
+/**
+ * Generates an array of snap angles [0, step, 2*step, ...] in [0, 360) for Konva Transformer.
+ */
+export function getRotationSnapArray(stepDeg: number): number[] {
+  if (!Number.isFinite(stepDeg) || stepDeg <= 0) return [];
+  const snaps: number[] = [];
+  for (let a = 0; a < 360; a += stepDeg) {
+    snaps.push(roundToPrecision(a, 2));
+  }
+  return snaps;
+}
+
+/**
+ * Returns the primary orientation angle (0–360°) of a single floor plan item, or null for polygons.
+ */
+export function getItemPrimaryAngleDeg(item: FloorPlanItem): number | null {
+  switch (item.type) {
+    case 'wall':
+      return getWallAngleDeg(item);
+    case 'door':
+    case 'window':
+    case 'room-label':
+    case 'furniture':
+      return normalizeAngle(item.rotation);
+    case 'lot-boundary':
+      return null;
+  }
+}
+
 export function getWallLength(wall: Pick<WallItem, 'x1' | 'y1' | 'x2' | 'y2'>): number {
   return roundToPrecision(Math.hypot(wall.x2 - wall.x1, wall.y2 - wall.y1), 3);
 }

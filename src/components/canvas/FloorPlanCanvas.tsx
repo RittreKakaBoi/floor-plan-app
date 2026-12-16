@@ -32,14 +32,17 @@ import {
   formatMeters,
   getHostWallEndDimensions,
   getItemsInMarquee,
+  getRotationSnapArray,
   getWallAngleDeg,
   getWallLength,
   metersToPx,
+  normalizeAngle,
   PIXELS_PER_METER,
   pxToMeters,
   resolveDraftEndpoint,
   resolveSmartSnap,
   roundToPrecision,
+  snapAngleToStep,
   snapPointToGrid,
   snapPointToNearestWall,
   translateFloorPlanItem,
@@ -79,6 +82,7 @@ interface FloorPlanCanvasProps {
   snapToGrid: boolean;
   objectSnap: boolean;
   showDimensions: boolean;
+  rotationSnapStep?: number;
   onSelectItems: (ids: string[]) => void;
   onToggleSelectItem: (id: string) => void;
   onAddSelectItems: (ids: string[]) => void;
@@ -117,6 +121,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       snapToGrid,
       objectSnap,
       showDimensions,
+      rotationSnapStep = 15,
       onSelectItems,
       onToggleSelectItem,
       onAddSelectItems,
@@ -172,6 +177,19 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
 
     // Active AutoCAD-style OSNAP / alignment tracking feedback
     const [activeSnap, setActiveSnap] = useState<SnapResult | null>(null);
+
+    // Live floating angle readout while dragging Konva's rotation handle
+    const [liveRotationBadge, setLiveRotationBadge] = useState<{
+      x: number;
+      y: number;
+      angle: number;
+      snapped: boolean;
+    } | null>(null);
+
+    const rotationSnaps = useMemo(
+      () => getRotationSnapArray(rotationSnapStep),
+      [rotationSnapStep]
+    );
 
     const parsedDraftLength = useMemo(() => {
       const trimmed = draftLengthInput.trim();
@@ -1414,8 +1432,8 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
               ref={transformerRef}
               enabledAnchors={enabledAnchors}
               rotateEnabled
-              rotationSnaps={[0, 15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180, 195, 210, 225, 240, 255, 270, 285, 300, 315, 330, 345]}
-              rotationSnapTolerance={5}
+              rotationSnaps={rotationSnaps}
+              rotationSnapTolerance={rotationSnapStep >= 45 ? 10 : 7}
               borderStroke="#2563EB"
               borderStrokeWidth={1.2}
               anchorFill="#FFFFFF"
@@ -1423,6 +1441,36 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
               anchorSize={8}
               anchorCornerRadius={2}
               keepRatio={false}
+              onTransform={(e) => {
+                const tr = transformerRef.current;
+                const node = tr?.nodes()[0];
+                if (!tr || !node) return;
+                if (tr.getActiveAnchor() !== 'rotater') {
+                  if (liveRotationBadge) setLiveRotationBadge(null);
+                  return;
+                }
+                const altBypass = Boolean((e.evt as MouseEvent | undefined)?.altKey);
+                let deg = normalizeAngle(node.rotation());
+                let snapped = false;
+                if (!altBypass && rotationSnapStep > 0) {
+                  const candidate = snapAngleToStep(deg, rotationSnapStep);
+                  const diff = Math.min(
+                    Math.abs(deg - candidate),
+                    360 - Math.abs(deg - candidate)
+                  );
+                  if (diff <= 0.6) {
+                    deg = candidate;
+                    snapped = true;
+                  }
+                }
+                setLiveRotationBadge({
+                  x: node.x(),
+                  y: node.y(),
+                  angle: deg,
+                  snapped,
+                });
+              }}
+              onTransformEnd={() => setLiveRotationBadge(null)}
               boundBoxFunc={(oldBox, newBox) => {
                 if (newBox.width < 24 || newBox.height < 14) {
                   return oldBox;
@@ -1430,6 +1478,47 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                 return newBox;
               }}
             />
+
+            {/* Live Canvas Rotation Handle Angle & Quick-Snap Badge */}
+            {liveRotationBadge && (() => {
+              const inv = 1 / scale;
+              const text = liveRotationBadge.snapped
+                ? `${liveRotationBadge.angle}° · SNAP`
+                : `${liveRotationBadge.angle}°`;
+              const badgeW = Math.max(54, text.length * 6.8 + 14);
+              return (
+                <Group
+                  x={liveRotationBadge.x}
+                  y={liveRotationBadge.y - 44 * inv}
+                  scaleX={inv}
+                  scaleY={inv}
+                  listening={false}
+                >
+                  <Rect
+                    x={-badgeW / 2}
+                    y={-12}
+                    width={badgeW}
+                    height={24}
+                    fill={liveRotationBadge.snapped ? '#059669' : '#0F172A'}
+                    cornerRadius={6}
+                    shadowColor="rgba(15, 23, 42, 0.25)"
+                    shadowBlur={8}
+                    shadowOffsetY={2}
+                  />
+                  <Text
+                    x={-badgeW / 2}
+                    y={-5.5}
+                    width={badgeW}
+                    align="center"
+                    text={text}
+                    fontSize={10.5}
+                    fontFamily="JetBrains Mono, monospace"
+                    fontStyle="700"
+                    fill="#FFFFFF"
+                  />
+                </Group>
+              );
+            })()}
 
             {/* Live Lot Boundary Polygon Plotting Preview */}
             {activeTool === 'lot-boundary' && (() => {

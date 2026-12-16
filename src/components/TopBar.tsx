@@ -7,6 +7,7 @@ import {
   ImageDown,
   Magnet,
   Redo2,
+  RotateCw,
   Ruler,
   Undo2,
 } from 'lucide-react';
@@ -16,12 +17,15 @@ interface TopBarProps {
   planName: string;
   canUndo: boolean;
   canRedo: boolean;
+  hasSelection: boolean;
+  isRotateBarOpen: boolean;
   snapToGrid: boolean;
   objectSnap: boolean;
   showDimensions: boolean;
   onPlanNameChange: (name: string) => void;
   onUndo: () => void;
   onRedo: () => void;
+  onToggleRotateBar: () => void;
   onToggleSnap: () => void;
   onToggleObjectSnap: () => void;
   onToggleDimensions: () => void;
@@ -35,12 +39,15 @@ export const TopBar: React.FC<TopBarProps> = ({
   planName,
   canUndo,
   canRedo,
+  hasSelection,
+  isRotateBarOpen,
   snapToGrid,
   objectSnap,
   showDimensions,
   onPlanNameChange,
   onUndo,
   onRedo,
+  onToggleRotateBar,
   onToggleSnap,
   onToggleObjectSnap,
   onToggleDimensions,
@@ -88,7 +95,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         />
       </div>
 
-      {/* Center: Undo/Redo & Canvas Drafting Toggles */}
+      {/* Center: Undo/Redo, Rotate & Canvas Drafting Toggles */}
       <div className="flex items-center gap-1.5">
         <div className="flex items-center bg-slate-50 border border-slate-200/90 rounded-lg p-0.5">
           <button
@@ -113,20 +120,40 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
         </div>
 
-        <div className="h-5 w-px bg-slate-200 mx-1 hidden md:block" />
+        <button
+          id="btn-topbar-rotate"
+          type="button"
+          onClick={onToggleRotateBar}
+          disabled={!hasSelection}
+          title={
+            hasSelection
+              ? 'Rotate selected object(s) by specific angle & quick snap'
+              : 'Select an object to rotate'
+          }
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+            isRotateBarOpen && hasSelection
+              ? 'bg-blue-700 text-white border-blue-700 shadow-xs'
+              : 'bg-white text-slate-700 border-slate-200 hover:bg-blue-50 hover:text-blue-700 hover:border-blue-200'
+          }`}
+        >
+          <RotateCw className="w-3.5 h-3.5 shrink-0" />
+          <span className="hidden md:inline">Rotate</span>
+        </button>
+
+        <div className="h-5 w-px bg-slate-200 mx-0.5 hidden md:block" />
 
         <button
           id="btn-toggle-osnap"
           type="button"
           onClick={onToggleObjectSnap}
           title="Toggle Smart Object Snap (Walls, Midpoint, Perpendicular, Alignment) [O]"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-all cursor-pointer ${
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap transition-all cursor-pointer ${
             objectSnap
               ? 'bg-emerald-50 text-emerald-800 border-emerald-200 shadow-2xs'
               : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
           }`}
         >
-          <Magnet className="w-3.5 h-3.5" />
+          <Magnet className="w-3.5 h-3.5 shrink-0" />
           <span className="hidden lg:inline">OSNAP</span>
         </button>
 
@@ -135,13 +162,13 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={onToggleSnap}
           title="Toggle Snap-to-Grid (0.5 m) [G]"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-all cursor-pointer ${
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap transition-all cursor-pointer ${
             snapToGrid
               ? 'bg-blue-50 text-blue-700 border-blue-200 shadow-2xs'
               : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
           }`}
         >
-          <Grid2x2 className="w-3.5 h-3.5" />
+          <Grid2x2 className="w-3.5 h-3.5 shrink-0" />
           <span className="hidden lg:inline">Grid 0.5m</span>
         </button>
 
@@ -150,13 +177,13 @@ export const TopBar: React.FC<TopBarProps> = ({
           type="button"
           onClick={onToggleDimensions}
           title="Toggle Wall Dimension Labels"
-          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-all cursor-pointer ${
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border whitespace-nowrap transition-all cursor-pointer ${
             showDimensions
               ? 'bg-blue-50 text-blue-700 border-blue-200 shadow-2xs'
               : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
           }`}
         >
-          <Ruler className="w-3.5 h-3.5" />
+          <Ruler className="w-3.5 h-3.5 shrink-0" />
           <span className="hidden lg:inline">Dimensions</span>
         </button>
       </div>
