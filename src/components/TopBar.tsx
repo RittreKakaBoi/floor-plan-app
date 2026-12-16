@@ -5,6 +5,7 @@ import {
   FolderOpen,
   Grid2x2,
   ImageDown,
+  Magnet,
   Redo2,
   Ruler,
   Undo2,
@@ -16,11 +17,13 @@ interface TopBarProps {
   canUndo: boolean;
   canRedo: boolean;
   snapToGrid: boolean;
+  objectSnap: boolean;
   showDimensions: boolean;
   onPlanNameChange: (name: string) => void;
   onUndo: () => void;
   onRedo: () => void;
   onToggleSnap: () => void;
+  onToggleObjectSnap: () => void;
   onToggleDimensions: () => void;
   onNewBlank: () => void;
   onSaveJson: () => void;
@@ -33,11 +36,13 @@ export const TopBar: React.FC<TopBarProps> = ({
   canUndo,
   canRedo,
   snapToGrid,
+  objectSnap,
   showDimensions,
   onPlanNameChange,
   onUndo,
   onRedo,
   onToggleSnap,
+  onToggleObjectSnap,
   onToggleDimensions,
   onNewBlank,
   onSaveJson,
@@ -111,6 +116,21 @@ export const TopBar: React.FC<TopBarProps> = ({
         <div className="h-5 w-px bg-slate-200 mx-1 hidden md:block" />
 
         <button
+          id="btn-toggle-osnap"
+          type="button"
+          onClick={onToggleObjectSnap}
+          title="Toggle Smart Object Snap (Walls, Midpoint, Perpendicular, Alignment) [O]"
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-all cursor-pointer ${
+            objectSnap
+              ? 'bg-emerald-50 text-emerald-800 border-emerald-200 shadow-2xs'
+              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+          }`}
+        >
+          <Magnet className="w-3.5 h-3.5" />
+          <span className="hidden lg:inline">OSNAP</span>
+        </button>
+
+        <button
           id="btn-toggle-snap"
           type="button"
           onClick={onToggleSnap}
@@ -122,7 +142,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           }`}
         >
           <Grid2x2 className="w-3.5 h-3.5" />
-          <span className="hidden lg:inline">Snap 0.5m</span>
+          <span className="hidden lg:inline">Grid 0.5m</span>
         </button>
 
         <button

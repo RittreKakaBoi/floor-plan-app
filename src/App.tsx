@@ -22,21 +22,28 @@ export function App() {
   const {
     state,
     items,
-    selectedItem,
+    selectedIds,
+    selectedItems,
     canUndo,
     canRedo,
     setTool,
-    selectItem,
+    selectItems,
+    toggleSelectItem,
+    addSelectItems,
+    selectAll,
     setPlanName,
     toggleSnap,
+    toggleObjectSnap,
     toggleDimensions,
     addItem,
     updateItemCommit,
     updateItemLive,
+    replaceItemsLive,
+    translateItemsCommit,
     commitLiveSnapshot,
-    deleteItem,
-    duplicateItem,
-    rotateItem,
+    deleteItems,
+    duplicateItems,
+    rotateItems,
     undo,
     redo,
     loadPlan,
@@ -76,7 +83,7 @@ export function App() {
           target.tagName === 'TEXTAREA' ||
           target.isContentEditable);
 
-      // Undo / Redo work even if focus isn't inside an input
+      // Ctrl/Cmd shortcuts when not typing in an input
       if ((e.ctrlKey || e.metaKey) && !isEditingInput) {
         const key = e.key.toLowerCase();
         if (key === 'z' && !e.shiftKey) {
@@ -89,9 +96,14 @@ export function App() {
           redo();
           return;
         }
-        if (key === 'd' && state.selectedId) {
+        if (key === 'a') {
           e.preventDefault();
-          duplicateItem(state.selectedId);
+          selectAll();
+          return;
+        }
+        if (key === 'd' && selectedIds.length > 0) {
+          e.preventDefault();
+          duplicateItems(selectedIds);
           return;
         }
       }
@@ -103,7 +115,7 @@ export function App() {
         if (state.activeTool !== 'select') {
           handleSelectTool('select');
         } else {
-          selectItem(null);
+          selectItems([]);
         }
         return;
       }
@@ -121,9 +133,9 @@ export function App() {
         }
       }
 
-      if ((e.key === 'Delete' || e.key === 'Backspace') && state.selectedId) {
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIds.length > 0) {
         e.preventDefault();
-        deleteItem(state.selectedId);
+        deleteItems(selectedIds);
         return;
       }
 
@@ -158,9 +170,12 @@ export function App() {
         case 'g':
           toggleSnap();
           break;
+        case 'o':
+          toggleObjectSnap();
+          break;
         case 'r':
-          if (state.selectedId) {
-            rotateItem(state.selectedId, e.shiftKey ? -90 : 90);
+          if (selectedIds.length > 0) {
+            rotateItems(selectedIds, e.shiftKey ? -90 : 90);
           }
           break;
       }
@@ -169,14 +184,16 @@ export function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
-    deleteItem,
-    duplicateItem,
+    deleteItems,
+    duplicateItems,
     handleSelectTool,
     redo,
-    rotateItem,
-    selectItem,
+    rotateItems,
+    selectAll,
+    selectItems,
+    selectedIds,
     state.activeTool,
-    state.selectedId,
+    toggleObjectSnap,
     toggleSnap,
     undo,
   ]);
@@ -244,11 +261,13 @@ export function App() {
         canUndo={canUndo}
         canRedo={canRedo}
         snapToGrid={state.snapToGrid}
+        objectSnap={state.objectSnap}
         showDimensions={state.showDimensions}
         onPlanNameChange={setPlanName}
         onUndo={undo}
         onRedo={redo}
         onToggleSnap={toggleSnap}
+        onToggleObjectSnap={toggleObjectSnap}
         onToggleDimensions={toggleDimensions}
         onNewBlank={handleNewBlank}
         onSaveJson={handleSaveJson}
@@ -264,12 +283,16 @@ export function App() {
             ref={canvasRef}
             items={items}
             activeTool={state.activeTool}
-            selectedId={state.selectedId}
+            selectedIds={selectedIds}
             snapToGrid={state.snapToGrid}
+            objectSnap={state.objectSnap}
             showDimensions={state.showDimensions}
-            onSelect={selectItem}
+            onSelectItems={selectItems}
+            onToggleSelectItem={toggleSelectItem}
+            onAddSelectItems={addSelectItems}
             onAddItem={addItem}
             onUpdateItemLive={updateItemLive}
+            onReplaceItemsLive={replaceItemsLive}
             onUpdateItemCommit={updateItemCommit}
             onCommitLiveSnapshot={commitLiveSnapshot}
             onScaleChange={setScale}
@@ -292,7 +315,7 @@ export function App() {
           {toast && (
             <div
               role="status"
-              className={`absolute top-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium shadow-md border transition-all ${
+              className={`absolute top-16 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium shadow-md border transition-all ${
                 toast.kind === 'success'
                   ? 'bg-slate-900 text-white border-slate-800'
                   : 'bg-red-50 text-red-800 border-red-200'
@@ -310,15 +333,19 @@ export function App() {
 
         <RightPropertiesPanel
           items={items}
-          selectedItem={selectedItem}
+          selectedItems={selectedItems}
           snapToGrid={state.snapToGrid}
+          objectSnap={state.objectSnap}
           showDimensions={state.showDimensions}
           labelInputRef={labelInputRef}
+          onSelectItems={selectItems}
           onUpdateItem={updateItemCommit}
-          onDeleteItem={deleteItem}
-          onDuplicateItem={duplicateItem}
-          onRotateItem={rotateItem}
+          onDeleteItems={deleteItems}
+          onDuplicateItems={duplicateItems}
+          onRotateItems={rotateItems}
+          onTranslateItems={translateItemsCommit}
           onToggleSnap={toggleSnap}
+          onToggleObjectSnap={toggleObjectSnap}
           onToggleDimensions={toggleDimensions}
           onLoadSample={handleLoadSample}
           onClearPlan={handleNewBlank}

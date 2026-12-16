@@ -1,4 +1,8 @@
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   Copy,
   FlipHorizontal2,
   FlipVertical2,
@@ -36,15 +40,19 @@ import {
 
 interface RightPropertiesPanelProps {
   items: FloorPlanItem[];
-  selectedItem: FloorPlanItem | null;
+  selectedItems: FloorPlanItem[];
   snapToGrid: boolean;
+  objectSnap: boolean;
   showDimensions: boolean;
   labelInputRef: React.RefObject<HTMLInputElement | null>;
+  onSelectItems: (ids: string[]) => void;
   onUpdateItem: (id: string, updater: (item: FloorPlanItem) => FloorPlanItem) => void;
-  onDeleteItem: (id: string) => void;
-  onDuplicateItem: (id: string) => void;
-  onRotateItem: (id: string, deltaDeg: number) => void;
+  onDeleteItems: (ids: string[]) => void;
+  onDuplicateItems: (ids: string[]) => void;
+  onRotateItems: (ids: string[], deltaDeg: number) => void;
+  onTranslateItems: (ids: string[], dx: number, dy: number) => void;
   onToggleSnap: () => void;
+  onToggleObjectSnap: () => void;
   onToggleDimensions: () => void;
   onLoadSample: () => void;
   onClearPlan: () => void;
@@ -105,35 +113,279 @@ function getItemTitle(item: FloorPlanItem): string {
     case 'wall':
       return 'Structural Wall';
     case 'lot-boundary':
-      return 'Lot Boundary';
+      return item.label || 'Lot Boundary';
     case 'door':
       return 'Swing Door';
     case 'window':
       return 'Window Opening';
     case 'room-label':
-      return 'Room Label';
+      return item.text || 'Room Label';
     case 'furniture':
-      return `${item.kind.charAt(0).toUpperCase() + item.kind.slice(1)} Block`;
+      return item.label || `${item.kind.charAt(0).toUpperCase() + item.kind.slice(1)} Block`;
   }
 }
 
 export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
   items,
-  selectedItem,
+  selectedItems,
   snapToGrid,
+  objectSnap,
   showDimensions,
   labelInputRef,
+  onSelectItems,
   onUpdateItem,
-  onDeleteItem,
-  onDuplicateItem,
-  onRotateItem,
+  onDeleteItems,
+  onDuplicateItems,
+  onRotateItems,
+  onTranslateItems,
   onToggleSnap,
+  onToggleObjectSnap,
   onToggleDimensions,
   onLoadSample,
   onClearPlan,
 }) => {
   const [nextCornerDist, setNextCornerDist] = useState(5);
   const [nextCornerAngle, setNextCornerAngle] = useState(0);
+  const [moveOffsetX, setMoveOffsetX] = useState(0);
+  const [moveOffsetY, setMoveOffsetY] = useState(0);
+
+  const selectedItem = selectedItems.length === 1 ? selectedItems[0] : null;
+  const selectedIds = selectedItems.map((i) => i.id);
+
+  // Multi-Selection Group Inspector
+  if (selectedItems.length > 1) {
+    const countsByType = selectedItems.reduce<Record<string, number>>((acc, item) => {
+      acc[item.type] = (acc[item.type] ?? 0) + 1;
+      return acc;
+    }, {});
+
+    return (
+      <aside
+        id="right-properties-panel"
+        aria-label="Multi-selection properties"
+        className="w-72 shrink-0 bg-white border-l border-slate-200 flex flex-col z-10 overflow-hidden"
+      >
+        {/* Multi-Selection Header */}
+        <div className="p-3.5 border-b border-slate-200 bg-blue-50/60 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <span className="inline-block text-[10px] font-bold uppercase tracking-wider text-blue-700 bg-white border border-blue-200 px-1.5 py-0.5 rounded">
+              Multi-Select
+            </span>
+            <h2
+              id="multi-select-count"
+              className="text-sm font-semibold text-slate-900 truncate mt-1"
+            >
+              {selectedItems.length} Objects Selected
+            </h2>
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              id="btn-prop-rotate-ccw"
+              type="button"
+              title="Rotate Group -90°"
+              onClick={() => onRotateItems(selectedIds, -90)}
+              className="p-1.5 rounded-md border border-slate-200 bg-white text-slate-600 hover:text-slate-950 hover:bg-slate-50 transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              id="btn-prop-rotate-cw"
+              type="button"
+              title="Rotate Group +90° (R)"
+              onClick={() => onRotateItems(selectedIds, 90)}
+              className="p-1.5 rounded-md border border-slate-200 bg-white text-slate-600 hover:text-slate-950 hover:bg-slate-50 transition-colors cursor-pointer"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              id="btn-prop-duplicate"
+              type="button"
+              title="Duplicate Selected Objects (Ctrl+D)"
+              onClick={() => onDuplicateItems(selectedIds)}
+              className="p-1.5 rounded-md border border-slate-200 bg-white text-slate-600 hover:text-slate-950 hover:bg-slate-50 transition-colors cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="p-4 space-y-4 overflow-y-auto flex-1">
+          {/* Type Breakdown Chips */}
+          <section className="space-y-2">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
+                Selection Summary
+              </h3>
+              <button
+                id="btn-clear-selection"
+                type="button"
+                onClick={() => onSelectItems([])}
+                className="text-[11px] font-medium text-blue-700 hover:underline cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {Object.entries(countsByType).map(([type, count]) => (
+                <span
+                  key={type}
+                  className="text-[11px] font-mono bg-slate-100 text-slate-700 border border-slate-200 rounded-md px-2 py-0.5"
+                >
+                  {count} {type}
+                </span>
+              ))}
+            </div>
+          </section>
+
+          {/* Group Nudge & Offset */}
+          <section className="space-y-2.5 pt-3 border-t border-slate-100">
+            <h3 className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
+              Move Group (0.5 m Nudge)
+            </h3>
+            <div className="grid grid-cols-4 gap-1">
+              <button
+                type="button"
+                title="Move Left 0.5m"
+                onClick={() => onTranslateItems(selectedIds, -0.5, 0)}
+                className="flex items-center justify-center py-1.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                title="Move Up 0.5m"
+                onClick={() => onTranslateItems(selectedIds, 0, -0.5)}
+                className="flex items-center justify-center py-1.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer"
+              >
+                <ArrowUp className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                title="Move Down 0.5m"
+                onClick={() => onTranslateItems(selectedIds, 0, 0.5)}
+                className="flex items-center justify-center py-1.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer"
+              >
+                <ArrowDown className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                title="Move Right 0.5m"
+                onClick={() => onTranslateItems(selectedIds, 0.5, 0)}
+                className="flex items-center justify-center py-1.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer"
+              >
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <NumberField
+                id="prop-group-dx"
+                label="Offset X"
+                value={moveOffsetX}
+                step={0.5}
+                onChange={setMoveOffsetX}
+              />
+              <NumberField
+                id="prop-group-dy"
+                label="Offset Y"
+                value={moveOffsetY}
+                step={0.5}
+                onChange={setMoveOffsetY}
+              />
+            </div>
+            <button
+              id="btn-group-apply-move"
+              type="button"
+              disabled={moveOffsetX === 0 && moveOffsetY === 0}
+              onClick={() => {
+                onTranslateItems(selectedIds, moveOffsetX, moveOffsetY);
+                setMoveOffsetX(0);
+                setMoveOffsetY(0);
+              }}
+              className="w-full py-1.5 px-2.5 rounded-md border border-blue-200 bg-blue-50 hover:bg-blue-100 text-xs font-medium text-blue-800 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed transition-colors"
+            >
+              Apply Offset
+            </button>
+          </section>
+
+          {/* Rotate Group */}
+          <section className="space-y-2 pt-3 border-t border-slate-100">
+            <h3 className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
+              Rotate Group Around Center
+            </h3>
+            <div className="grid grid-cols-4 gap-1">
+              {[-90, -15, 15, 90].map((delta) => (
+                <button
+                  key={delta}
+                  type="button"
+                  onClick={() => onRotateItems(selectedIds, delta)}
+                  className="py-1 rounded text-[11px] font-mono font-medium border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer"
+                >
+                  {delta > 0 ? `+${delta}°` : `${delta}°`}
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {/* Selected Objects List */}
+          <section className="space-y-1.5 pt-3 border-t border-slate-100">
+            <h3 className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
+              Selected Objects
+            </h3>
+            <div className="space-y-1 max-h-48 overflow-y-auto pr-0.5">
+              {selectedItems.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex items-center justify-between gap-2 rounded-md border border-slate-200/80 bg-slate-50/70 px-2 py-1.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectItems([item.id])}
+                    title="Focus only this object"
+                    className="text-left min-w-0 flex-1 cursor-pointer group"
+                  >
+                    <div className="text-xs font-medium text-slate-800 group-hover:text-blue-700 truncate">
+                      {getItemTitle(item)}
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-400 uppercase">
+                      {item.type}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    title="Remove from selection"
+                    onClick={() =>
+                      onSelectItems(selectedIds.filter((id) => id !== item.id))
+                    }
+                    className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
+
+        {/* Delete All Selected */}
+        <div className="p-3.5 border-t border-slate-200 bg-slate-50/60">
+          <button
+            id="btn-delete-selected"
+            type="button"
+            onClick={() => onDeleteItems(selectedIds)}
+            className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>Delete {selectedItems.length} Objects</span>
+            <kbd className="text-[10px] font-mono bg-white/80 text-red-600 px-1.5 py-0.5 rounded border border-red-200">
+              Del
+            </kbd>
+          </button>
+        </div>
+      </aside>
+    );
+  }
 
   // Overview metrics when nothing is selected
   if (!selectedItem) {
@@ -217,6 +469,20 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
             <h3 className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-2">
               Drafting Preferences
             </h3>
+            <label className="flex items-center justify-between rounded-lg border border-emerald-200/80 bg-emerald-50/40 px-3 py-2 cursor-pointer hover:bg-emerald-50/80 transition-colors">
+              <div>
+                <div className="text-xs font-medium text-slate-800">Smart Snap (OSNAP)</div>
+                <div className="text-[10px] text-slate-500">
+                  Walls, midpoints, 90° & guides
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={objectSnap}
+                onChange={onToggleObjectSnap}
+                className="h-4 w-4 accent-emerald-700 rounded cursor-pointer"
+              />
+            </label>
             <label className="flex items-center justify-between rounded-lg border border-slate-200/80 px-3 py-2 cursor-pointer hover:bg-slate-50 transition-colors">
               <div>
                 <div className="text-xs font-medium text-slate-800">Snap to Grid</div>
@@ -342,7 +608,7 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
             id="btn-prop-rotate-ccw"
             type="button"
             title="Rotate -90°"
-            onClick={() => onRotateItem(selectedItem.id, -90)}
+            onClick={() => onRotateItems([selectedItem.id], -90)}
             className="p-1.5 rounded-md border border-slate-200 bg-white text-slate-600 hover:text-slate-950 hover:bg-slate-50 transition-colors cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
@@ -351,7 +617,7 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
             id="btn-prop-rotate-cw"
             type="button"
             title="Rotate +90° (R)"
-            onClick={() => onRotateItem(selectedItem.id, 90)}
+            onClick={() => onRotateItems([selectedItem.id], 90)}
             className="p-1.5 rounded-md border border-slate-200 bg-white text-slate-600 hover:text-slate-950 hover:bg-slate-50 transition-colors cursor-pointer"
           >
             <RotateCw className="w-3.5 h-3.5" />
@@ -360,7 +626,7 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
             id="btn-prop-duplicate"
             type="button"
             title="Duplicate Item"
-            onClick={() => onDuplicateItem(selectedItem.id)}
+            onClick={() => onDuplicateItems([selectedItem.id])}
             className="p-1.5 rounded-md border border-slate-200 bg-white text-slate-600 hover:text-slate-950 hover:bg-slate-50 transition-colors cursor-pointer"
           >
             <Copy className="w-3.5 h-3.5" />
@@ -644,7 +910,7 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
                     <button
                       key={delta}
                       type="button"
-                      onClick={() => onRotateItem(lot.id, delta)}
+                      onClick={() => onRotateItems([lot.id], delta)}
                       className="py-1 rounded text-[11px] font-mono font-medium border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer"
                     >
                       {delta > 0 ? `+${delta}°` : `${delta}°`}
@@ -1227,7 +1493,7 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
         <button
           id="btn-delete-selected"
           type="button"
-          onClick={() => onDeleteItem(selectedItem.id)}
+          onClick={() => onDeleteItems([selectedItem.id])}
           className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 transition-colors cursor-pointer"
         >
           <Trash2 className="w-3.5 h-3.5" />

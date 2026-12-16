@@ -14,13 +14,15 @@ import {
 interface WindowShapeProps {
   win: WindowItem;
   isSelected: boolean;
+  isMultiSelected: boolean;
   isSelectMode: boolean;
   snapToGrid: boolean;
   canvasBg: string;
   walls: WallItem[];
-  onSelect: () => void;
+  onSelect: (additive: boolean) => void;
   onDragStartSnapshot: () => void;
   onUpdateLive: (updater: (item: WindowItem) => WindowItem) => void;
+  onGroupDragMove?: (dxMeters: number, dyMeters: number) => void;
   onCommitSnapshot: () => void;
   registerNode?: (id: string, node: Konva.Group | null) => void;
 }
@@ -29,6 +31,7 @@ export const WindowShape: React.FC<WindowShapeProps> = React.memo(
   ({
     win,
     isSelected,
+    isMultiSelected,
     isSelectMode,
     snapToGrid,
     canvasBg,
@@ -36,9 +39,11 @@ export const WindowShape: React.FC<WindowShapeProps> = React.memo(
     onSelect,
     onDragStartSnapshot,
     onUpdateLive,
+    onGroupDragMove,
     onCommitSnapshot,
     registerNode,
   }) => {
+    const dragStartOriginRef = React.useRef<{ x: number; y: number } | null>(null);
     const x = metersToPx(win.x);
     const y = metersToPx(win.y);
     const w = Math.max(20, metersToPx(win.width));
@@ -53,6 +58,15 @@ export const WindowShape: React.FC<WindowShapeProps> = React.memo(
         x: pxToMeters(e.target.x()),
         y: pxToMeters(e.target.y()),
       };
+      if (isMultiSelected && onGroupDragMove && dragStartOriginRef.current) {
+        const snapped = snapPointToGrid(rawPt, snapToGrid && !e.evt.altKey, 0.25);
+        e.target.position({ x: metersToPx(snapped.x), y: metersToPx(snapped.y) });
+        const dx = roundToPrecision(snapped.x - dragStartOriginRef.current.x, 3);
+        const dy = roundToPrecision(snapped.y - dragStartOriginRef.current.y, 3);
+        onGroupDragMove(dx, dy);
+        return;
+      }
+
       const wallSnap = !e.evt.altKey ? snapPointToNearestWall(rawPt, walls, 0.45, true) : null;
       if (wallSnap) {
         e.target.position({ x: metersToPx(wallSnap.x), y: metersToPx(wallSnap.y) });
@@ -103,19 +117,23 @@ export const WindowShape: React.FC<WindowShapeProps> = React.memo(
         onClick={(e) => {
           if (!isSelectMode) return;
           e.cancelBubble = true;
-          onSelect();
+          onSelect(e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey);
         }}
         onTap={(e) => {
           if (!isSelectMode) return;
           e.cancelBubble = true;
-          onSelect();
+          onSelect(false);
         }}
         onDragStart={() => {
-          onSelect();
+          dragStartOriginRef.current = { x: win.x, y: win.y };
+          if (!isSelected) onSelect(false);
           onDragStartSnapshot();
         }}
         onDragMove={handleDragMove}
-        onDragEnd={() => onCommitSnapshot()}
+        onDragEnd={() => {
+          dragStartOriginRef.current = null;
+          onCommitSnapshot();
+        }}
         onTransformStart={() => onDragStartSnapshot()}
         onTransformEnd={handleTransformEnd}
       >

@@ -179,6 +179,10 @@ export const LeftToolbar: React.FC<LeftToolbarProps> = ({ activeTool, onSelectTo
             <span className="font-mono text-slate-600">Scroll</span>
           </div>
           <div className="flex justify-between">
+            <span>Multi-select</span>
+            <span className="font-mono text-slate-600">Drag / Ctrl+Click</span>
+          </div>
+          <div className="flex justify-between">
             <span>Pan canvas</span>
             <span className="font-mono text-slate-600">Space + Drag</span>
           </div>

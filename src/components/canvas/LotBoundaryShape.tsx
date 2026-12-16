@@ -17,20 +17,31 @@ import {
 interface LotBoundaryShapeProps {
   lot: LotBoundaryItem;
   isSelected: boolean;
+  isMultiSelected: boolean;
   isSelectMode: boolean;
   snapToGrid: boolean;
   scale: number;
-  onSelect: () => void;
+  onSelect: (additive: boolean) => void;
   onDragStartSnapshot: () => void;
   onUpdateLive: (updater: (item: LotBoundaryItem) => LotBoundaryItem) => void;
   onUpdateCommit: (updater: (item: LotBoundaryItem) => LotBoundaryItem) => void;
+  onGroupDragMove?: (dxMeters: number, dyMeters: number) => void;
+  onGroupDragEnd?: (dxMeters: number, dyMeters: number) => void;
   onCommitSnapshot: () => void;
+  onSnapCorner?: (
+    rawPt: Point2D,
+    excludeLotId: string,
+    anchor: Point2D | null,
+    modifiers: { altKey: boolean; shiftKey: boolean }
+  ) => Point2D;
+  onClearSnap?: () => void;
 }
 
 export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
   ({
     lot,
     isSelected,
+    isMultiSelected,
     isSelectMode,
     snapToGrid,
     scale,
@@ -38,7 +49,11 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
     onDragStartSnapshot,
     onUpdateLive,
     onUpdateCommit,
+    onGroupDragMove,
+    onGroupDragEnd,
     onCommitSnapshot,
+    onSnapCorner,
+    onClearSnap,
   }) => {
     if (lot.points.length < 3) return null;
 
@@ -61,8 +76,23 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
     const invScale = 1 / Math.max(0.7, Math.min(scale, 1.35));
 
     const handleBodyDragStart = () => {
-      onSelect();
+      if (!isSelected) onSelect(false);
       onDragStartSnapshot();
+    };
+
+    const handleBodyDragMove = (e: Konva.KonvaEventObject<DragEvent>) => {
+      if (!isMultiSelected || !onGroupDragMove) return;
+      const dxMeters = pxToMeters(e.target.x());
+      const dyMeters = pxToMeters(e.target.y());
+      const useSnap = snapToGrid && !e.evt.altKey;
+      const anchor = lot.points[0];
+      const snappedAnchor = snapPointToGrid(
+        { x: anchor.x + dxMeters, y: anchor.y + dyMeters },
+        useSnap
+      );
+      const deltaX = roundToPrecision(snappedAnchor.x - anchor.x, 3);
+      const deltaY = roundToPrecision(snappedAnchor.y - anchor.y, 3);
+      onGroupDragMove(deltaX, deltaY);
     };
 
     const handleBodyDragEnd = (e: Konva.KonvaEventObject<DragEvent>) => {
@@ -78,6 +108,11 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
       );
       const deltaX = roundToPrecision(snappedAnchor.x - anchor.x, 3);
       const deltaY = roundToPrecision(snappedAnchor.y - anchor.y, 3);
+
+      if (isMultiSelected && onGroupDragEnd) {
+        onGroupDragEnd(deltaX, deltaY);
+        return;
+      }
 
       onUpdateLive((item) => ({
         ...item,
@@ -95,7 +130,13 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
         x: pxToMeters(e.target.x()),
         y: pxToMeters(e.target.y()),
       };
-      const snapped = snapPointToGrid(rawPt, snapToGrid && !e.evt.altKey);
+      const prevCorner = lot.points[(index - 1 + lot.points.length) % lot.points.length] ?? null;
+      const snapped = onSnapCorner
+        ? onSnapCorner(rawPt, lot.id, prevCorner, {
+            altKey: e.evt.altKey,
+            shiftKey: e.evt.shiftKey,
+          })
+        : snapPointToGrid(rawPt, snapToGrid && !e.evt.altKey);
       e.target.position({ x: metersToPx(snapped.x), y: metersToPx(snapped.y) });
 
       onUpdateLive((item) => ({
@@ -138,14 +179,15 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
           onClick={(e) => {
             if (!isSelectMode) return;
             e.cancelBubble = true;
-            onSelect();
+            onSelect(e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey);
           }}
           onTap={(e) => {
             if (!isSelectMode) return;
             e.cancelBubble = true;
-            onSelect();
+            onSelect(false);
           }}
           onDragStart={handleBodyDragStart}
+          onDragMove={handleBodyDragMove}
           onDragEnd={handleBodyDragEnd}
         >
           {/* Selection halo */}
@@ -274,107 +316,105 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
             );
           })}
 
-        {/* Corner survey monument pins (unselected) */}
-        {!isSelected &&
+        {/* Interactive Midpoint '+' Insert Handles when selected */}
+        {isSelected &&
+          isSelectMode &&
           lot.points.map((pt, idx) => {
-            const size = 6 / Math.sqrt(scale);
+            const next = lot.points[(idx + 1) % lot.points.length];
+            const len = Math.hypot(next.x - pt.x, next.y - pt.y);
+            if (len < 1.0) return null;
+            const mx = metersToPx((pt.x + next.x) / 2);
+            const my = metersToPx((pt.y + next.y) / 2);
+            const r = 6 / Math.sqrt(scale);
             return (
-              <Rect
-                key={`pin-${idx}`}
-                x={metersToPx(pt.x) - size / 2}
-                y={metersToPx(pt.y) - size / 2}
-                width={size}
-                height={size}
-                fill="#FFFFFF"
-                stroke="#0F766E"
-                strokeWidth={1.6 / Math.sqrt(scale)}
-                listening={false}
-              />
-            );
-          })}
-
-        {/* Interactive Vertex Handles & Midpoint Insert Buttons when selected */}
-        {isSelected && isSelectMode && (
-          <>
-            {/* Midpoint '+' insert handles */}
-            {lot.points.map((pt, idx) => {
-              const next = lot.points[(idx + 1) % lot.points.length];
-              const len = Math.hypot(next.x - pt.x, next.y - pt.y);
-              if (len < 1.0) return null;
-              const mx = metersToPx((pt.x + next.x) / 2);
-              const my = metersToPx((pt.y + next.y) / 2);
-              const r = 6 / Math.sqrt(scale);
-              return (
-                <Group
-                  key={`mid-${idx}`}
-                  name="selection-handle"
-                  x={mx}
-                  y={my}
-                  onClick={(e) => {
-                    e.cancelBubble = true;
-                    handleInsertMidpoint(idx);
-                  }}
-                  onTap={(e) => {
-                    e.cancelBubble = true;
-                    handleInsertMidpoint(idx);
-                  }}
-                >
-                  <Circle
-                    radius={r}
-                    fill="#EFF6FF"
-                    stroke="#2563EB"
-                    strokeWidth={1.3 / Math.sqrt(scale)}
-                  />
-                  <Text
-                    x={-r}
-                    y={-r * 0.72}
-                    width={r * 2}
-                    align="center"
-                    text="+"
-                    fontSize={r * 1.4}
-                    fontStyle="700"
-                    fill="#1D4ED8"
-                    listening={false}
-                  />
-                </Group>
-              );
-            })}
-
-            {/* Draggable corner vertex handles */}
-            {lot.points.map((pt, idx) => (
-              <Group key={`vtx-${idx}`} name="selection-handle">
+              <Group
+                key={`mid-${idx}`}
+                name="selection-handle"
+                x={mx}
+                y={my}
+                onClick={(e) => {
+                  e.cancelBubble = true;
+                  handleInsertMidpoint(idx);
+                }}
+                onTap={(e) => {
+                  e.cancelBubble = true;
+                  handleInsertMidpoint(idx);
+                }}
+              >
                 <Circle
-                  x={metersToPx(pt.x)}
-                  y={metersToPx(pt.y)}
-                  radius={handleRadius}
-                  fill="#FFFFFF"
-                  stroke="#1D4ED8"
-                  strokeWidth={2.2 / Math.sqrt(scale)}
-                  draggable
-                  onDragStart={(e) => {
-                    e.cancelBubble = true;
-                    onDragStartSnapshot();
-                  }}
-                  onDragMove={(e) => handleVertexDragMove(idx, e)}
-                  onDragEnd={(e) => {
-                    e.cancelBubble = true;
-                    onCommitSnapshot();
-                  }}
+                  radius={r}
+                  fill="#EFF6FF"
+                  stroke="#2563EB"
+                  strokeWidth={1.3 / Math.sqrt(scale)}
                 />
                 <Text
-                  x={metersToPx(pt.x) + handleRadius + 3 / scale}
-                  y={metersToPx(pt.y) - handleRadius - 8 / scale}
-                  text={`P${idx + 1}`}
-                  fontSize={10 / Math.max(0.75, Math.min(scale, 1.35))}
-                  fontFamily="JetBrains Mono, monospace"
+                  x={-r}
+                  y={-r * 0.72}
+                  width={r * 2}
+                  align="center"
+                  text="+"
+                  fontSize={r * 1.4}
                   fontStyle="700"
                   fill="#1D4ED8"
                   listening={false}
                 />
               </Group>
-            ))}
-          </>
-        )}
+            );
+          })}
+
+        {/* Persistent corner handles (directly draggable in Select mode even before selecting) */}
+        {lot.points.map((pt, idx) => (
+          <Group key={`vtx-${idx}`} name={isSelected ? 'selection-handle' : 'lot-pin'}>
+            <Circle
+              x={metersToPx(pt.x)}
+              y={metersToPx(pt.y)}
+              radius={isSelected ? handleRadius : 4.2 / Math.sqrt(scale)}
+              hitStrokeWidth={isSelectMode ? 12 / Math.sqrt(scale) : 0}
+              fill="#FFFFFF"
+              stroke={isSelected ? '#1D4ED8' : '#0F766E'}
+              strokeWidth={(isSelected ? 2.2 : 1.7) / Math.sqrt(scale)}
+              draggable={isSelectMode}
+              listening={isSelectMode}
+              onMouseEnter={(e) => {
+                if (!isSelectMode) return;
+                const c = e.target.getStage()?.container();
+                if (c) c.style.cursor = 'grab';
+              }}
+              onMouseLeave={(e) => {
+                const c = e.target.getStage()?.container();
+                if (c) c.style.cursor = '';
+              }}
+              onClick={(e) => {
+                if (!isSelectMode) return;
+                e.cancelBubble = true;
+                onSelect(e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey);
+              }}
+              onDragStart={(e) => {
+                e.cancelBubble = true;
+                onSelect(false);
+                onDragStartSnapshot();
+              }}
+              onDragMove={(e) => handleVertexDragMove(idx, e)}
+              onDragEnd={(e) => {
+                e.cancelBubble = true;
+                onClearSnap?.();
+                onCommitSnapshot();
+              }}
+            />
+            {isSelected && isSelectMode && (
+              <Text
+                x={metersToPx(pt.x) + handleRadius + 3 / scale}
+                y={metersToPx(pt.y) - handleRadius - 8 / scale}
+                text={`P${idx + 1}`}
+                fontSize={10 / Math.max(0.75, Math.min(scale, 1.35))}
+                fontFamily="JetBrains Mono, monospace"
+                fontStyle="700"
+                fill="#1D4ED8"
+                listening={false}
+              />
+            )}
+          </Group>
+        ))}
       </Group>
     );
   }

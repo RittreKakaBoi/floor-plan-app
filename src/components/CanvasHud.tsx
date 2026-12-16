@@ -14,10 +14,10 @@ interface CanvasHudProps {
 }
 
 const TOOL_HINTS: Record<ToolType, string> = {
-  select: 'Click to select · Drag empty space to pan · Drag handles to resize',
-  wall: 'Click to start wall · Click again to place & chain · Esc or Right-Click to finish',
+  select: 'Drag box to multi-select · Ctrl/Shift+Click to add · Space+Drag to pan',
+  wall: 'Click to start wall · Tab to enter Length & Angle · Esc or Right-Click to finish',
   'lot-boundary':
-    'Click corners to plot lot · Click P1, Double-Click, or Enter to close · Backspace undoes corner',
+    'Click corners to plot lot · Tab to enter Length & Angle · Click P1 or Enter to close',
   door: 'Hover near a wall to snap & align · Click to place swing door',
   window: 'Hover near a wall to snap & align · Click to place window',
   'room-label': 'Click anywhere on the plan to place a room label',

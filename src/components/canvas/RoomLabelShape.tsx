@@ -13,11 +13,13 @@ import {
 interface RoomLabelShapeProps {
   label: RoomLabelItem;
   isSelected: boolean;
+  isMultiSelected: boolean;
   isSelectMode: boolean;
   snapToGrid: boolean;
-  onSelect: () => void;
+  onSelect: (additive: boolean) => void;
   onDragStartSnapshot: () => void;
   onUpdateLive: (updater: (item: RoomLabelItem) => RoomLabelItem) => void;
+  onGroupDragMove?: (dxMeters: number, dyMeters: number) => void;
   onCommitSnapshot: () => void;
   onRequestEdit?: () => void;
   registerNode?: (id: string, node: Konva.Group | null) => void;
@@ -27,15 +29,18 @@ export const RoomLabelShape: React.FC<RoomLabelShapeProps> = React.memo(
   ({
     label,
     isSelected,
+    isMultiSelected,
     isSelectMode,
     snapToGrid,
     onSelect,
     onDragStartSnapshot,
     onUpdateLive,
+    onGroupDragMove,
     onCommitSnapshot,
     onRequestEdit,
     registerNode,
   }) => {
+    const dragStartOriginRef = React.useRef<{ x: number; y: number } | null>(null);
     const x = metersToPx(label.x);
     const y = metersToPx(label.y);
     const boxW = Math.max(120, label.text.length * (label.fontSize * 0.78) + 20);
@@ -49,7 +54,13 @@ export const RoomLabelShape: React.FC<RoomLabelShapeProps> = React.memo(
       };
       const snapped = snapPointToGrid(rawPt, snapToGrid && !e.evt.altKey, 0.25);
       e.target.position({ x: metersToPx(snapped.x), y: metersToPx(snapped.y) });
-      onUpdateLive((l) => ({ ...l, x: snapped.x, y: snapped.y }));
+      if (isMultiSelected && onGroupDragMove && dragStartOriginRef.current) {
+        const dx = roundToPrecision(snapped.x - dragStartOriginRef.current.x, 3);
+        const dy = roundToPrecision(snapped.y - dragStartOriginRef.current.y, 3);
+        onGroupDragMove(dx, dy);
+      } else {
+        onUpdateLive((l) => ({ ...l, x: snapped.x, y: snapped.y }));
+      }
     };
 
     const handleTransformEnd = (e: Konva.KonvaEventObject<Event>) => {
@@ -76,25 +87,29 @@ export const RoomLabelShape: React.FC<RoomLabelShapeProps> = React.memo(
         onClick={(e) => {
           if (!isSelectMode) return;
           e.cancelBubble = true;
-          onSelect();
+          onSelect(e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey);
         }}
         onTap={(e) => {
           if (!isSelectMode) return;
           e.cancelBubble = true;
-          onSelect();
+          onSelect(false);
         }}
         onDblClick={(e) => {
           if (!isSelectMode) return;
           e.cancelBubble = true;
-          onSelect();
+          onSelect(false);
           onRequestEdit?.();
         }}
         onDragStart={() => {
-          onSelect();
+          dragStartOriginRef.current = { x: label.x, y: label.y };
+          if (!isSelected) onSelect(false);
           onDragStartSnapshot();
         }}
         onDragMove={handleDragMove}
-        onDragEnd={() => onCommitSnapshot()}
+        onDragEnd={() => {
+          dragStartOriginRef.current = null;
+          onCommitSnapshot();
+        }}
         onTransformStart={() => onDragStartSnapshot()}
         onTransformEnd={handleTransformEnd}
       >

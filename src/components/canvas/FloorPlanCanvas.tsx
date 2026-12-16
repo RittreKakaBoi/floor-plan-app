@@ -25,25 +25,32 @@ import {
 import {
   computePlanBounds,
   computePolygonArea,
-  constrainWallAngle,
   createId,
   findNearestWallEndpoint,
   formatArea,
   formatMeters,
+  getItemsInMarquee,
   getWallAngleDeg,
   getWallLength,
   metersToPx,
+  PIXELS_PER_METER,
   pxToMeters,
+  resolveDraftEndpoint,
+  resolveSmartSnap,
   roundToPrecision,
   snapPointToGrid,
   snapPointToNearestWall,
+  translateFloorPlanItem,
+  type SnapResult,
 } from '../../utils/geometry';
 import { downloadDataUrl, sanitizeFilename } from '../../utils/serialization';
 import { DoorShape } from './DoorShape';
+import { DraftDimensionBar } from './DraftDimensionBar';
 import { FurnitureShape } from './FurnitureShape';
 import { GridLayer } from './GridLayer';
 import { LotBoundaryShape } from './LotBoundaryShape';
 import { RoomLabelShape } from './RoomLabelShape';
+import { SnapOverlay } from './SnapOverlay';
 import { WallShape } from './WallShape';
 import { WindowShape } from './WindowShape';
 
@@ -65,12 +72,16 @@ export interface FloorPlanCanvasHandle {
 interface FloorPlanCanvasProps {
   items: FloorPlanItem[];
   activeTool: ToolType;
-  selectedId: string | null;
+  selectedIds: string[];
   snapToGrid: boolean;
+  objectSnap: boolean;
   showDimensions: boolean;
-  onSelect: (id: string | null) => void;
+  onSelectItems: (ids: string[]) => void;
+  onToggleSelectItem: (id: string) => void;
+  onAddSelectItems: (ids: string[]) => void;
   onAddItem: (item: FloorPlanItem, select?: boolean) => void;
   onUpdateItemLive: (id: string, updater: (item: FloorPlanItem) => FloorPlanItem) => void;
+  onReplaceItemsLive: (items: FloorPlanItem[]) => void;
   onUpdateItemCommit: (id: string, updater: (item: FloorPlanItem) => FloorPlanItem) => void;
   onCommitLiveSnapshot: (beforeItems: FloorPlanItem[]) => void;
   onScaleChange: (scale: number) => void;
@@ -87,17 +98,27 @@ interface GhostPlacement {
   snappedToWall: boolean;
 }
 
+interface MarqueeDraft {
+  start: Point2D;
+  current: Point2D;
+  additive: boolean;
+}
+
 export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvasProps>(
   (
     {
       items,
       activeTool,
-      selectedId,
+      selectedIds,
       snapToGrid,
+      objectSnap,
       showDimensions,
-      onSelect,
+      onSelectItems,
+      onToggleSelectItem,
+      onAddSelectItems,
       onAddItem,
       onUpdateItemLive,
+      onReplaceItemsLive,
       onUpdateItemCommit,
       onCommitLiveSnapshot,
       onScaleChange,
@@ -121,11 +142,13 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
     const [stagePos, setStagePos] = useState({ x: 140, y: 110 });
     const [scale, setScale] = useState(1);
 
-    // Pan state
+    // Pan state (Space+drag or middle-mouse drag)
     const [isSpaceHeld, setIsSpaceHeld] = useState(false);
     const [isPanning, setIsPanning] = useState(false);
     const panOriginRef = useRef<{ pointerX: number; pointerY: number; stageX: number; stageY: number } | null>(null);
-    const didPanMoveRef = useRef(false);
+
+    // Marquee rectangle selection state (left-drag on empty canvas in Select mode)
+    const [marquee, setMarquee] = useState<MarqueeDraft | null>(null);
 
     // Wall drawing state
     const [wallDraftStart, setWallDraftStart] = useState<Point2D | null>(null);
@@ -135,8 +158,35 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
     const [lotDraftPoints, setLotDraftPoints] = useState<Point2D[]>([]);
     const [lotDraftCursor, setLotDraftCursor] = useState<Point2D | null>(null);
 
+    // Manual Length & Angle override inputs while drawing walls or lot boundaries
+    const [draftLengthInput, setDraftLengthInput] = useState('');
+    const [draftAngleInput, setDraftAngleInput] = useState('');
+    const draftLengthInputRef = useRef<HTMLInputElement>(null);
+
     // Ghost preview for doors, windows, labels, furniture
     const [ghost, setGhost] = useState<GhostPlacement | null>(null);
+
+    // Active AutoCAD-style OSNAP / alignment tracking feedback
+    const [activeSnap, setActiveSnap] = useState<SnapResult | null>(null);
+
+    const parsedDraftLength = useMemo(() => {
+      const trimmed = draftLengthInput.trim();
+      if (!trimmed) return null;
+      const n = parseFloat(trimmed);
+      return Number.isFinite(n) && n > 0 ? n : null;
+    }, [draftLengthInput]);
+
+    const parsedDraftAngle = useMemo(() => {
+      const trimmed = draftAngleInput.trim();
+      if (!trimmed) return null;
+      const n = parseFloat(trimmed);
+      return Number.isFinite(n) ? n : null;
+    }, [draftAngleInput]);
+
+    const clearDraftOverrides = useCallback(() => {
+      setDraftLengthInput('');
+      setDraftAngleInput('');
+    }, []);
 
     const lotBoundaries = useMemo(
       () => items.filter((item): item is LotBoundaryItem => item.type === 'lot-boundary'),
@@ -163,9 +213,16 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       [items]
     );
 
-    const selectedItem = useMemo(
-      () => items.find((i) => i.id === selectedId) ?? null,
-      [items, selectedId]
+    const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+    const selectedItems = useMemo(
+      () => items.filter((i) => selectedIdSet.has(i.id)),
+      [items, selectedIdSet]
+    );
+    const selectedItem = selectedItems.length === 1 ? selectedItems[0] : null;
+    const isMultiSelected = selectedIds.length > 1;
+    const multiSelectBounds = useMemo(
+      () => (isMultiSelected ? computePlanBounds(selectedItems, 0.15) : null),
+      [isMultiSelected, selectedItems]
     );
 
     const registerNode = useCallback((id: string, node: Konva.Group | null) => {
@@ -192,7 +249,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       return () => observer.disconnect();
     }, []);
 
-    // Track spacebar for pan mode
+    // Track spacebar for pan mode and Tab to focus Length input during line drafting
     useEffect(() => {
       const onKeyDown = (e: KeyboardEvent) => {
         const tag = (e.target as HTMLElement | null)?.tagName;
@@ -200,6 +257,15 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
         if (e.code === 'Space' && !e.repeat) {
           e.preventDefault();
           setIsSpaceHeld(true);
+          return;
+        }
+        const isDraftingLine =
+          (activeTool === 'wall' && wallDraftStart !== null) ||
+          (activeTool === 'lot-boundary' && lotDraftPoints.length > 0);
+        if (e.key === 'Tab' && isDraftingLine) {
+          e.preventDefault();
+          draftLengthInputRef.current?.focus();
+          draftLengthInputRef.current?.select();
         }
       };
       const onKeyUp = (e: KeyboardEvent) => {
@@ -215,7 +281,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
         window.removeEventListener('keydown', onKeyDown);
         window.removeEventListener('keyup', onKeyUp);
       };
-    }, []);
+    }, [activeTool, lotDraftPoints.length, wallDraftStart]);
 
     // Sync scale up to parent HUD
     useEffect(() => {
@@ -311,10 +377,63 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
         onAddItem(newLot, true);
         setLotDraftPoints([]);
         setLotDraftCursor(null);
+        setActiveSnap(null);
+        clearDraftOverrides();
         onSetTool('select');
         return true;
       },
-      [lotBoundaries.length, onAddItem, onSetTool]
+      [clearDraftOverrides, lotBoundaries.length, onAddItem, onSetTool]
+    );
+
+    const commitWallSegment = useCallback(
+      (startPt: Point2D, endPt: Point2D, terminateOnExisting = false) => {
+        const length = Math.hypot(endPt.x - startPt.x, endPt.y - startPt.y);
+        if (length < 0.15) return;
+        const newWall: WallItem = {
+          id: createId('wall'),
+          type: 'wall',
+          x1: startPt.x,
+          y1: startPt.y,
+          x2: endPt.x,
+          y2: endPt.y,
+          thickness: 0.15,
+        };
+        onAddItem(newWall, false);
+        clearDraftOverrides();
+        setActiveSnap(null);
+        const closedLoop =
+          terminateOnExisting || findNearestWallEndpoint(endPt, walls, 0.05) !== null;
+        if (closedLoop) {
+          setWallDraftStart(null);
+          setWallDraftEnd(null);
+        } else {
+          setWallDraftStart(endPt);
+          setWallDraftEnd(endPt);
+        }
+      },
+      [clearDraftOverrides, onAddItem, walls]
+    );
+
+    const commitLotCorner = useCallback(
+      (nextPt: Point2D) => {
+        if (lotDraftPoints.length >= 3) {
+          const first = lotDraftPoints[0];
+          if (Math.hypot(nextPt.x - first.x, nextPt.y - first.y) <= 0.15) {
+            commitLotDraft(lotDraftPoints);
+            return;
+          }
+        }
+        if (lotDraftPoints.length > 0) {
+          const prev = lotDraftPoints[lotDraftPoints.length - 1];
+          if (Math.hypot(nextPt.x - prev.x, nextPt.y - prev.y) < 0.1) {
+            return;
+          }
+        }
+        setLotDraftPoints((prev) => [...prev, nextPt]);
+        setLotDraftCursor(nextPt);
+        clearDraftOverrides();
+      },
+      [clearDraftOverrides, commitLotDraft, lotDraftPoints]
     );
 
     useImperativeHandle(
@@ -329,6 +448,8 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
           setWallDraftEnd(null);
           setLotDraftPoints([]);
           setLotDraftCursor(null);
+          setActiveSnap(null);
+          clearDraftOverrides();
           setGhost(null);
         },
         finishLotDraft: () => commitLotDraft(lotDraftPoints),
@@ -409,6 +530,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       }),
       [
         applyZoomAroundPoint,
+        clearDraftOverrides,
         commitLotDraft,
         fitToView,
         items,
@@ -429,16 +551,43 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       return { x: pxToMeters(wx), y: pxToMeters(wy) };
     }, [scale, stagePos]);
 
-    const snapEndpoint = useCallback(
-      (rawPt: Point2D, excludeId?: string, disableSnap = false): Point2D => {
-        if (disableSnap) {
-          return { x: roundToPrecision(rawPt.x, 2), y: roundToPrecision(rawPt.y, 2) };
+    const runSmartSnap = useCallback(
+      (
+        rawPt: Point2D,
+        opts?: {
+          anchor?: Point2D | null;
+          extensionAxis?: { origin: Point2D; angleRad: number } | null;
+          excludeWallId?: string;
+          excludeLotId?: string;
+          disableAll?: boolean;
+          shiftConstrain?: boolean;
         }
-        const nearCorner = findNearestWallEndpoint(rawPt, walls, 0.25, excludeId);
-        if (nearCorner) return nearCorner;
-        return snapPointToGrid(rawPt, snapToGrid);
+      ): SnapResult =>
+        resolveSmartSnap(rawPt, {
+          walls,
+          lotBoundaries,
+          anchor: opts?.anchor ?? null,
+          extensionAxis: opts?.extensionAxis ?? null,
+          excludeWallId: opts?.excludeWallId,
+          excludeLotId: opts?.excludeLotId,
+          gridSnap: snapToGrid,
+          objectSnap,
+          disableAll: opts?.disableAll ?? false,
+          shiftConstrain: opts?.shiftConstrain ?? false,
+          scale,
+        }),
+      [lotBoundaries, objectSnap, scale, snapToGrid, walls]
+    );
+
+    const handleShapeSelect = useCallback(
+      (id: string, additive: boolean) => {
+        if (additive) {
+          onToggleSelectItem(id);
+        } else {
+          onSelectItems([id]);
+        }
       },
-      [snapToGrid, walls]
+      [onSelectItems, onToggleSelectItem]
     );
 
     const handleDragStartSnapshot = useCallback(() => {
@@ -451,6 +600,31 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
         dragSnapshotRef.current = null;
       }
     }, [onCommitLiveSnapshot]);
+
+    const handleGroupDragMove = useCallback(
+      (draggedId: string, dx: number, dy: number, excludeDragged: boolean) => {
+        const base = dragSnapshotRef.current ?? items;
+        const nextItems = base.map((item) => {
+          if (!selectedIdSet.has(item.id)) return item;
+          if (excludeDragged && item.id === draggedId) return item;
+          return translateFloorPlanItem(item, dx, dy);
+        });
+        onReplaceItemsLive(nextItems);
+      },
+      [items, onReplaceItemsLive, selectedIdSet]
+    );
+
+    const handleGroupDragEnd = useCallback(
+      (dx: number, dy: number) => {
+        const base = dragSnapshotRef.current ?? items;
+        const nextItems = base.map((item) =>
+          selectedIdSet.has(item.id) ? translateFloorPlanItem(item, dx, dy) : item
+        );
+        onReplaceItemsLive(nextItems);
+        handleCommitSnapshot();
+      },
+      [handleCommitSnapshot, items, onReplaceItemsLive, selectedIdSet]
+    );
 
     const handleWheel = (e: Konva.KonvaEventObject<WheelEvent>) => {
       e.evt.preventDefault();
@@ -474,6 +648,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
         if (wallDraftStart) {
           setWallDraftStart(null);
           setWallDraftEnd(null);
+          setActiveSnap(null);
         }
         if (activeTool === 'lot-boundary' && lotDraftPoints.length >= 3) {
           commitLotDraft(lotDraftPoints);
@@ -486,10 +661,9 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
 
       const clickedEmpty = e.target === stage;
 
-      // Pan via middle click, Space+drag, or dragging empty canvas in Select mode
-      if (e.evt.button === 1 || isSpaceHeld || (activeTool === 'select' && clickedEmpty && e.evt.button === 0)) {
+      // Pan via middle click or Space+drag
+      if (e.evt.button === 1 || isSpaceHeld) {
         setIsPanning(true);
-        didPanMoveRef.current = false;
         panOriginRef.current = {
           pointerX: pointer.x,
           pointerY: pointer.y,
@@ -504,17 +678,31 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       const worldPt = getPointerWorldMeters();
       if (!worldPt) return;
 
-      if (activeTool === 'lot-boundary') {
-        let nextPt = snapPointToGrid(worldPt, snapToGrid && !e.evt.altKey);
-        if (lotDraftPoints.length > 0 && e.evt.shiftKey) {
-          nextPt = snapPointToGrid(
-            constrainWallAngle(lotDraftPoints[lotDraftPoints.length - 1], worldPt),
-            snapToGrid && !e.evt.altKey
-          );
-        }
+      // Marquee rectangle selection when left-dragging on empty canvas in Select mode
+      if (activeTool === 'select' && clickedEmpty) {
+        setMarquee({
+          start: worldPt,
+          current: worldPt,
+          additive: e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey,
+        });
+        return;
+      }
 
-        // Clicking close to the first corner (after >= 3 vertices) closes the lot polygon
-        if (lotDraftPoints.length >= 3) {
+      if (activeTool === 'lot-boundary') {
+        const lastAnchor =
+          lotDraftPoints.length > 0 ? lotDraftPoints[lotDraftPoints.length - 1] : null;
+        const snapRes = runSmartSnap(worldPt, {
+          anchor: lastAnchor,
+          disableAll: e.evt.altKey,
+          shiftConstrain: e.evt.shiftKey,
+        });
+        let nextPt = snapRes.point;
+
+        // Apply manual length/angle overrides if entered
+        if (lastAnchor && (parsedDraftLength !== null || parsedDraftAngle !== null)) {
+          nextPt = resolveDraftEndpoint(lastAnchor, nextPt, parsedDraftLength, parsedDraftAngle);
+        } else if (lotDraftPoints.length >= 3) {
+          // Clicking close to the first corner (after >= 3 vertices) closes the lot polygon
           const first = lotDraftPoints[0];
           const distToStart = Math.hypot(worldPt.x - first.x, worldPt.y - first.y);
           if (distToStart <= 0.45) {
@@ -523,55 +711,40 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
           }
         }
 
-        // Ignore duplicate click on exact same point as previous vertex
-        if (lotDraftPoints.length > 0) {
-          const prev = lotDraftPoints[lotDraftPoints.length - 1];
-          if (Math.hypot(nextPt.x - prev.x, nextPt.y - prev.y) < 0.1) {
-            return;
-          }
-        }
-
-        setLotDraftPoints((prev) => [...prev, nextPt]);
-        setLotDraftCursor(nextPt);
+        commitLotCorner(nextPt);
         return;
       }
 
       if (activeTool === 'wall') {
-        const snapped = snapEndpoint(worldPt, undefined, e.evt.altKey);
         if (!wallDraftStart) {
-          setWallDraftStart(snapped);
-          setWallDraftEnd(snapped);
+          const startSnap = runSmartSnap(worldPt, {
+            disableAll: e.evt.altKey,
+          });
+          setWallDraftStart(startSnap.point);
+          setWallDraftEnd(startSnap.point);
+          setActiveSnap(startSnap);
+          clearDraftOverrides();
         } else {
-          let endPt = snapped;
-          if (e.evt.shiftKey) {
-            endPt = snapPointToGrid(
-              constrainWallAngle(wallDraftStart, worldPt),
-              snapToGrid && !e.evt.altKey
-            );
-          }
-          const length = Math.hypot(endPt.x - wallDraftStart.x, endPt.y - wallDraftStart.y);
-          if (length >= 0.15) {
-            const newWall: WallItem = {
-              id: createId('wall'),
-              type: 'wall',
-              x1: wallDraftStart.x,
-              y1: wallDraftStart.y,
-              x2: endPt.x,
-              y2: endPt.y,
-              thickness: 0.15,
-            };
-            onAddItem(newWall, false);
-            // Chain next wall from the end of this wall for fast room outlining
-            const closedLoop =
-              findNearestWallEndpoint(endPt, walls, 0.05) !== null;
-            if (closedLoop) {
-              setWallDraftStart(null);
-              setWallDraftEnd(null);
-            } else {
-              setWallDraftStart(endPt);
-              setWallDraftEnd(endPt);
-            }
-          }
+          const endSnap = runSmartSnap(worldPt, {
+            anchor: wallDraftStart,
+            disableAll: e.evt.altKey,
+            shiftConstrain: e.evt.shiftKey,
+          });
+          const hasManualOverride = parsedDraftLength !== null || parsedDraftAngle !== null;
+          const endPt = resolveDraftEndpoint(
+            wallDraftStart,
+            endSnap.point,
+            parsedDraftLength,
+            parsedDraftAngle
+          );
+          const snappedOntoWall =
+            !hasManualOverride &&
+            (endSnap.kind === 'endpoint' ||
+              endSnap.kind === 'intersection' ||
+              endSnap.kind === 'midpoint' ||
+              endSnap.kind === 'perpendicular' ||
+              endSnap.kind === 'nearest-wall');
+          commitWallSegment(wallDraftStart, endPt, snappedOntoWall);
         }
         return;
       }
@@ -671,9 +844,6 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       if (isPanning && panOriginRef.current) {
         const dx = pointer.x - panOriginRef.current.pointerX;
         const dy = pointer.y - panOriginRef.current.pointerY;
-        if (Math.hypot(dx, dy) > 3) {
-          didPanMoveRef.current = true;
-        }
         setStagePos({
           x: panOriginRef.current.stageX + dx,
           y: panOriginRef.current.stageY + dy,
@@ -685,39 +855,55 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       if (!worldPt) return;
       onCursorMove({ x: roundToPrecision(worldPt.x, 2), y: roundToPrecision(worldPt.y, 2) });
 
+      if (marquee) {
+        setMarquee((prev) => (prev ? { ...prev, current: worldPt } : null));
+        return;
+      }
+
       if (activeTool === 'lot-boundary') {
-        let candidate = snapPointToGrid(worldPt, snapToGrid && !e.evt.altKey);
-        if (lotDraftPoints.length > 0 && e.evt.shiftKey) {
-          candidate = snapPointToGrid(
-            constrainWallAngle(lotDraftPoints[lotDraftPoints.length - 1], worldPt),
-            snapToGrid && !e.evt.altKey
-          );
-        }
+        const lastAnchor =
+          lotDraftPoints.length > 0 ? lotDraftPoints[lotDraftPoints.length - 1] : null;
+        const snapRes = runSmartSnap(worldPt, {
+          anchor: lastAnchor,
+          disableAll: e.evt.altKey,
+          shiftConstrain: e.evt.shiftKey,
+        });
+        let candidate = snapRes.point;
+        let showSnap: SnapResult | null = snapRes;
+
         if (lotDraftPoints.length >= 3) {
           const first = lotDraftPoints[0];
           if (Math.hypot(worldPt.x - first.x, worldPt.y - first.y) <= 0.45) {
             candidate = first;
+            showSnap = null;
           }
         }
         setLotDraftCursor(candidate);
+        setActiveSnap(
+          parsedDraftLength !== null && parsedDraftAngle !== null ? null : showSnap
+        );
         return;
       }
 
       if (activeTool === 'wall') {
         if (wallDraftStart) {
-          let candidate = snapEndpoint(worldPt, undefined, e.evt.altKey);
-          if (e.evt.shiftKey) {
-            candidate = snapPointToGrid(
-              constrainWallAngle(wallDraftStart, worldPt),
-              snapToGrid && !e.evt.altKey
-            );
-          }
-          setWallDraftEnd(candidate);
+          const snapRes = runSmartSnap(worldPt, {
+            anchor: wallDraftStart,
+            disableAll: e.evt.altKey,
+            shiftConstrain: e.evt.shiftKey,
+          });
+          setWallDraftEnd(snapRes.point);
+          setActiveSnap(
+            parsedDraftLength !== null && parsedDraftAngle !== null ? null : snapRes
+          );
         } else {
-          const snapped = snapEndpoint(worldPt, undefined, e.evt.altKey);
+          const snapRes = runSmartSnap(worldPt, {
+            disableAll: e.evt.altKey,
+          });
+          setActiveSnap(snapRes);
           setGhost({
-            x: snapped.x,
-            y: snapped.y,
+            x: snapRes.point.x,
+            y: snapRes.point.y,
             rotation: 0,
             thickness: 0.15,
             snappedToWall: false,
@@ -725,6 +911,8 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
         }
         return;
       }
+
+      setActiveSnap(null);
 
       if (activeTool === 'door' || activeTool === 'window') {
         const wallSnap = !e.evt.altKey ? snapPointToNearestWall(worldPt, walls, 0.45, true) : null;
@@ -765,12 +953,30 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
 
     const handleMouseUp = () => {
       if (isPanning) {
-        const wasClickOnEmpty = !didPanMoveRef.current && activeTool === 'select' && !isSpaceHeld;
         setIsPanning(false);
         panOriginRef.current = null;
-        if (wasClickOnEmpty) {
-          onSelect(null);
+        return;
+      }
+      if (marquee) {
+        const dxPx = (marquee.current.x - marquee.start.x) * PIXELS_PER_METER * scale;
+        const dyPx = (marquee.current.y - marquee.start.y) * PIXELS_PER_METER * scale;
+        const dragged = Math.hypot(dxPx, dyPx) > 5;
+        if (dragged) {
+          const matchedIds = getItemsInMarquee(items, {
+            minX: marquee.start.x,
+            minY: marquee.start.y,
+            maxX: marquee.current.x,
+            maxY: marquee.current.y,
+          });
+          if (marquee.additive) {
+            onAddSelectItems(matchedIds);
+          } else {
+            onSelectItems(matchedIds);
+          }
+        } else if (!marquee.additive) {
+          onSelectItems([]);
         }
+        setMarquee(null);
       }
     };
 
@@ -795,25 +1001,50 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       return [];
     }, [selectedItem]);
 
+    // Resolve active wall endpoint using optional manual length/angle overrides
+    const resolvedWallEnd = useMemo(() => {
+      if (!wallDraftStart) return null;
+      const pointerEnd = wallDraftEnd ?? wallDraftStart;
+      return resolveDraftEndpoint(
+        wallDraftStart,
+        pointerEnd,
+        parsedDraftLength,
+        parsedDraftAngle
+      );
+    }, [parsedDraftAngle, parsedDraftLength, wallDraftEnd, wallDraftStart]);
+
+    // Resolve active lot boundary cursor using optional manual length/angle overrides
+    const resolvedLotCursor = useMemo(() => {
+      if (lotDraftPoints.length === 0) return lotDraftCursor;
+      const last = lotDraftPoints[lotDraftPoints.length - 1];
+      const pointerEnd = lotDraftCursor ?? last;
+      return resolveDraftEndpoint(
+        last,
+        pointerEnd,
+        parsedDraftLength,
+        parsedDraftAngle
+      );
+    }, [lotDraftCursor, lotDraftPoints, parsedDraftAngle, parsedDraftLength]);
+
     // Live wall preview metrics
     const wallPreviewInfo = useMemo(() => {
-      if (!wallDraftStart || !wallDraftEnd) return null;
+      if (!wallDraftStart || !resolvedWallEnd) return null;
       const len = getWallLength({
         x1: wallDraftStart.x,
         y1: wallDraftStart.y,
-        x2: wallDraftEnd.x,
-        y2: wallDraftEnd.y,
+        x2: resolvedWallEnd.x,
+        y2: resolvedWallEnd.y,
       });
       const angle = getWallAngleDeg({
         x1: wallDraftStart.x,
         y1: wallDraftStart.y,
-        x2: wallDraftEnd.x,
-        y2: wallDraftEnd.y,
+        x2: resolvedWallEnd.x,
+        y2: resolvedWallEnd.y,
       });
       const x1 = metersToPx(wallDraftStart.x);
       const y1 = metersToPx(wallDraftStart.y);
-      const x2 = metersToPx(wallDraftEnd.x);
-      const y2 = metersToPx(wallDraftEnd.y);
+      const x2 = metersToPx(resolvedWallEnd.x);
+      const y2 = metersToPx(resolvedWallEnd.y);
       const midX = (x1 + x2) / 2;
       const midY = (y1 + y2) / 2;
       const rad = (angle * Math.PI) / 180;
@@ -821,7 +1052,67 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       const labelX = midX - Math.sin(rad) * offset;
       const labelY = midY + Math.cos(rad) * offset;
       return { x1, y1, x2, y2, len, angle, labelX, labelY };
-    }, [wallDraftStart, wallDraftEnd, scale]);
+    }, [wallDraftStart, resolvedWallEnd, scale]);
+
+    // Active line-drafting bar state (shown for Wall after start click, or Lot Boundary after P1)
+    const activeLineDraft = useMemo(() => {
+      if (activeTool === 'wall' && wallDraftStart && resolvedWallEnd) {
+        return {
+          mode: 'wall' as const,
+          liveLength: getWallLength({
+            x1: wallDraftStart.x,
+            y1: wallDraftStart.y,
+            x2: resolvedWallEnd.x,
+            y2: resolvedWallEnd.y,
+          }),
+          liveAngle: getWallAngleDeg({
+            x1: wallDraftStart.x,
+            y1: wallDraftStart.y,
+            x2: resolvedWallEnd.x,
+            y2: resolvedWallEnd.y,
+          }),
+          endPt: resolvedWallEnd,
+        };
+      }
+      if (activeTool === 'lot-boundary' && lotDraftPoints.length > 0 && resolvedLotCursor) {
+        const last = lotDraftPoints[lotDraftPoints.length - 1];
+        return {
+          mode: 'lot-boundary' as const,
+          liveLength: getWallLength({
+            x1: last.x,
+            y1: last.y,
+            x2: resolvedLotCursor.x,
+            y2: resolvedLotCursor.y,
+          }),
+          liveAngle: getWallAngleDeg({
+            x1: last.x,
+            y1: last.y,
+            x2: resolvedLotCursor.x,
+            y2: resolvedLotCursor.y,
+          }),
+          endPt: resolvedLotCursor,
+        };
+      }
+      return null;
+    }, [activeTool, lotDraftPoints, resolvedLotCursor, resolvedWallEnd, wallDraftStart]);
+
+    const handleCommitActiveLineSegment = useCallback(() => {
+      if (!activeLineDraft) return;
+      if (activeLineDraft.mode === 'wall' && wallDraftStart) {
+        commitWallSegment(wallDraftStart, activeLineDraft.endPt);
+      } else if (activeLineDraft.mode === 'lot-boundary') {
+        commitLotCorner(activeLineDraft.endPt);
+      }
+    }, [activeLineDraft, commitLotCorner, commitWallSegment, wallDraftStart]);
+
+    const handleFinishActiveLineDraft = useCallback(() => {
+      setWallDraftStart(null);
+      setWallDraftEnd(null);
+      setLotDraftPoints([]);
+      setLotDraftCursor(null);
+      setActiveSnap(null);
+      clearDraftOverrides();
+    }, [clearDraftOverrides]);
 
     const cursorClass = isPanning
       ? 'cursor-grabbing'
@@ -840,8 +1131,31 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
         onMouseLeave={() => {
           onCursorMove(null);
           setGhost(null);
+          setActiveSnap(null);
         }}
       >
+        {activeLineDraft && (
+          <DraftDimensionBar
+            mode={activeLineDraft.mode}
+            lotCornerCount={lotDraftPoints.length}
+            liveLength={activeLineDraft.liveLength}
+            liveAngle={activeLineDraft.liveAngle}
+            lengthInput={draftLengthInput}
+            angleInput={draftAngleInput}
+            lengthInputRef={draftLengthInputRef}
+            onLengthInputChange={setDraftLengthInput}
+            onAngleInputChange={setDraftAngleInput}
+            onCommitSegment={handleCommitActiveLineSegment}
+            onClearOverrides={clearDraftOverrides}
+            onCloseLot={
+              activeLineDraft.mode === 'lot-boundary' && lotDraftPoints.length >= 3
+                ? () => commitLotDraft(lotDraftPoints)
+                : undefined
+            }
+            onFinishDraft={handleFinishActiveLineDraft}
+          />
+        )}
+
         <Stage
           ref={stageRef}
           width={viewport.width}
@@ -876,11 +1190,12 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
               <LotBoundaryShape
                 key={lot.id}
                 lot={lot}
-                isSelected={selectedId === lot.id}
+                isSelected={selectedIdSet.has(lot.id)}
+                isMultiSelected={isMultiSelected && selectedIdSet.has(lot.id)}
                 isSelectMode={activeTool === 'select'}
                 snapToGrid={snapToGrid}
                 scale={scale}
-                onSelect={() => onSelect(lot.id)}
+                onSelect={(additive) => handleShapeSelect(lot.id, additive)}
                 onDragStartSnapshot={handleDragStartSnapshot}
                 onUpdateLive={(fn) =>
                   onUpdateItemLive(lot.id, (prev) =>
@@ -892,7 +1207,20 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                     prev.type === 'lot-boundary' ? fn(prev) : prev
                   )
                 }
+                onGroupDragMove={(dx, dy) => handleGroupDragMove(lot.id, dx, dy, true)}
+                onGroupDragEnd={handleGroupDragEnd}
                 onCommitSnapshot={handleCommitSnapshot}
+                onSnapCorner={(pt, exLotId, anchorPt, mods) => {
+                  const res = runSmartSnap(pt, {
+                    excludeLotId: exLotId,
+                    anchor: anchorPt,
+                    disableAll: mods.altKey,
+                    shiftConstrain: mods.shiftKey,
+                  });
+                  setActiveSnap(res);
+                  return res.point;
+                }}
+                onClearSnap={() => setActiveSnap(null)}
               />
             ))}
 
@@ -901,16 +1229,18 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
               <FurnitureShape
                 key={item.id}
                 item={item}
-                isSelected={selectedId === item.id}
+                isSelected={selectedIdSet.has(item.id)}
+                isMultiSelected={isMultiSelected && selectedIdSet.has(item.id)}
                 isSelectMode={activeTool === 'select'}
                 snapToGrid={snapToGrid}
-                onSelect={() => onSelect(item.id)}
+                onSelect={(additive) => handleShapeSelect(item.id, additive)}
                 onDragStartSnapshot={handleDragStartSnapshot}
                 onUpdateLive={(fn) =>
                   onUpdateItemLive(item.id, (prev) =>
                     prev.type === 'furniture' ? fn(prev) : prev
                   )
                 }
+                onGroupDragMove={(dx, dy) => handleGroupDragMove(item.id, dx, dy, false)}
                 onCommitSnapshot={handleCommitSnapshot}
                 registerNode={registerNode}
               />
@@ -921,21 +1251,35 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
               <WallShape
                 key={wall.id}
                 wall={wall}
-                isSelected={selectedId === wall.id}
+                isSelected={selectedIdSet.has(wall.id)}
+                isMultiSelected={isMultiSelected && selectedIdSet.has(wall.id)}
                 isSelectMode={activeTool === 'select'}
                 showDimensions={showDimensions}
                 snapToGrid={snapToGrid}
                 scale={scale}
                 allWalls={walls}
-                onSelect={() => onSelect(wall.id)}
+                onSelect={(additive) => handleShapeSelect(wall.id, additive)}
                 onDragStartSnapshot={handleDragStartSnapshot}
                 onUpdateLive={(fn) =>
                   onUpdateItemLive(wall.id, (prev) =>
                     prev.type === 'wall' ? fn(prev) : prev
                   )
                 }
+                onGroupDragMove={(dx, dy) => handleGroupDragMove(wall.id, dx, dy, true)}
+                onGroupDragEnd={handleGroupDragEnd}
                 onCommitSnapshot={handleCommitSnapshot}
-                onSnapEndpoint={(pt, exId) => snapEndpoint(pt, exId, false)}
+                onSnapEndpoint={(pt, exId, anchorPt, mods, extAxis) => {
+                  const res = runSmartSnap(pt, {
+                    excludeWallId: exId,
+                    anchor: anchorPt,
+                    extensionAxis: extAxis,
+                    disableAll: mods.altKey,
+                    shiftConstrain: mods.shiftKey,
+                  });
+                  setActiveSnap(res);
+                  return res.point;
+                }}
+                onClearSnap={() => setActiveSnap(null)}
               />
             ))}
 
@@ -944,18 +1288,20 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
               <DoorShape
                 key={door.id}
                 door={door}
-                isSelected={selectedId === door.id}
+                isSelected={selectedIdSet.has(door.id)}
+                isMultiSelected={isMultiSelected && selectedIdSet.has(door.id)}
                 isSelectMode={activeTool === 'select'}
                 snapToGrid={snapToGrid}
                 canvasBg={CANVAS_BG}
                 walls={walls}
-                onSelect={() => onSelect(door.id)}
+                onSelect={(additive) => handleShapeSelect(door.id, additive)}
                 onDragStartSnapshot={handleDragStartSnapshot}
                 onUpdateLive={(fn) =>
                   onUpdateItemLive(door.id, (prev) =>
                     prev.type === 'door' ? fn(prev) : prev
                   )
                 }
+                onGroupDragMove={(dx, dy) => handleGroupDragMove(door.id, dx, dy, false)}
                 onCommitSnapshot={handleCommitSnapshot}
                 registerNode={registerNode}
               />
@@ -966,18 +1312,20 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
               <WindowShape
                 key={win.id}
                 win={win}
-                isSelected={selectedId === win.id}
+                isSelected={selectedIdSet.has(win.id)}
+                isMultiSelected={isMultiSelected && selectedIdSet.has(win.id)}
                 isSelectMode={activeTool === 'select'}
                 snapToGrid={snapToGrid}
                 canvasBg={CANVAS_BG}
                 walls={walls}
-                onSelect={() => onSelect(win.id)}
+                onSelect={(additive) => handleShapeSelect(win.id, additive)}
                 onDragStartSnapshot={handleDragStartSnapshot}
                 onUpdateLive={(fn) =>
                   onUpdateItemLive(win.id, (prev) =>
                     prev.type === 'window' ? fn(prev) : prev
                   )
                 }
+                onGroupDragMove={(dx, dy) => handleGroupDragMove(win.id, dx, dy, false)}
                 onCommitSnapshot={handleCommitSnapshot}
                 registerNode={registerNode}
               />
@@ -988,16 +1336,18 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
               <RoomLabelShape
                 key={label.id}
                 label={label}
-                isSelected={selectedId === label.id}
+                isSelected={selectedIdSet.has(label.id)}
+                isMultiSelected={isMultiSelected && selectedIdSet.has(label.id)}
                 isSelectMode={activeTool === 'select'}
                 snapToGrid={snapToGrid}
-                onSelect={() => onSelect(label.id)}
+                onSelect={(additive) => handleShapeSelect(label.id, additive)}
                 onDragStartSnapshot={handleDragStartSnapshot}
                 onUpdateLive={(fn) =>
                   onUpdateItemLive(label.id, (prev) =>
                     prev.type === 'room-label' ? fn(prev) : prev
                   )
                 }
+                onGroupDragMove={(dx, dy) => handleGroupDragMove(label.id, dx, dy, false)}
                 onCommitSnapshot={handleCommitSnapshot}
                 onRequestEdit={onRequestLabelEdit}
                 registerNode={registerNode}
@@ -1031,30 +1381,30 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
 
             {/* Live Lot Boundary Polygon Plotting Preview */}
             {activeTool === 'lot-boundary' && (() => {
-              const previewPoints = lotDraftCursor
-                ? [...lotDraftPoints, lotDraftCursor]
+              const previewPoints = resolvedLotCursor
+                ? [...lotDraftPoints, resolvedLotCursor]
                 : lotDraftPoints;
               const isClosing =
                 lotDraftPoints.length >= 3 &&
-                lotDraftCursor !== null &&
+                resolvedLotCursor !== null &&
                 Math.hypot(
-                  lotDraftCursor.x - lotDraftPoints[0].x,
-                  lotDraftCursor.y - lotDraftPoints[0].y
-                ) < 0.01;
+                  resolvedLotCursor.x - lotDraftPoints[0].x,
+                  resolvedLotCursor.y - lotDraftPoints[0].y
+                ) < 0.05;
               const flatPreview = previewPoints.flatMap((p) => [metersToPx(p.x), metersToPx(p.y)]);
               const lastPlaced =
                 lotDraftPoints.length > 0 ? lotDraftPoints[lotDraftPoints.length - 1] : null;
               const activeLen =
-                lastPlaced && lotDraftCursor
-                  ? Math.hypot(lotDraftCursor.x - lastPlaced.x, lotDraftCursor.y - lastPlaced.y)
+                lastPlaced && resolvedLotCursor
+                  ? Math.hypot(resolvedLotCursor.x - lastPlaced.x, resolvedLotCursor.y - lastPlaced.y)
                   : 0;
               const activeAngle =
-                lastPlaced && lotDraftCursor
+                lastPlaced && resolvedLotCursor
                   ? getWallAngleDeg({
                       x1: lastPlaced.x,
                       y1: lastPlaced.y,
-                      x2: lotDraftCursor.x,
-                      y2: lotDraftCursor.y,
+                      x2: resolvedLotCursor.x,
+                      y2: resolvedLotCursor.y,
                     })
                   : 0;
               const previewArea =
@@ -1085,10 +1435,10 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                   )}
 
                   {/* Initial cursor snap dot before first click */}
-                  {lotDraftPoints.length === 0 && lotDraftCursor && (
+                  {lotDraftPoints.length === 0 && resolvedLotCursor && (
                     <Circle
-                      x={metersToPx(lotDraftCursor.x)}
-                      y={metersToPx(lotDraftCursor.y)}
+                      x={metersToPx(resolvedLotCursor.x)}
+                      y={metersToPx(resolvedLotCursor.y)}
                       radius={5 / scale}
                       fill="#0F766E"
                       stroke="#FFFFFF"
@@ -1133,10 +1483,22 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                     );
                   })}
 
+                  {/* Target preview endpoint dot when locked */}
+                  {lastPlaced && resolvedLotCursor && activeLen >= 0.1 && !isClosing && (
+                    <Circle
+                      x={metersToPx(resolvedLotCursor.x)}
+                      y={metersToPx(resolvedLotCursor.y)}
+                      radius={4.5 / scale}
+                      fill="#0F766E"
+                      stroke="#FFFFFF"
+                      strokeWidth={1.8 / scale}
+                    />
+                  )}
+
                   {/* Floating live edge length, angle, and running area badge */}
-                  {lastPlaced && lotDraftCursor && activeLen >= 0.1 && (() => {
-                    const mx = metersToPx((lastPlaced.x + lotDraftCursor.x) / 2);
-                    const my = metersToPx((lastPlaced.y + lotDraftCursor.y) / 2);
+                  {lastPlaced && resolvedLotCursor && activeLen >= 0.1 && (() => {
+                    const mx = metersToPx((lastPlaced.x + resolvedLotCursor.x) / 2);
+                    const my = metersToPx((lastPlaced.y + resolvedLotCursor.y) / 2);
                     const rad = (activeAngle * Math.PI) / 180;
                     const lx = mx - Math.sin(rad) * (24 / scale);
                     const ly = my + Math.cos(rad) * (24 / scale);
@@ -1390,6 +1752,117 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                   </Group>
                 );
               })()}
+
+            {/* Subtle Group Bounding Box when multiple objects are selected */}
+            {multiSelectBounds && activeTool === 'select' && (() => {
+              const gx = metersToPx(multiSelectBounds.minX);
+              const gy = metersToPx(multiSelectBounds.minY);
+              const gw = metersToPx(multiSelectBounds.width);
+              const gh = metersToPx(multiSelectBounds.height);
+              const badgeText = `${selectedIds.length} selected`;
+              const badgeW = Math.max(66, badgeText.length * 6.5 + 14);
+              const inv = 1 / scale;
+              return (
+                <Group listening={false}>
+                  <Rect
+                    x={gx}
+                    y={gy}
+                    width={gw}
+                    height={gh}
+                    stroke="#2563EB"
+                    strokeWidth={1.25 * inv}
+                    dash={[6 * inv, 4 * inv]}
+                    fill="rgba(37, 99, 235, 0.025)"
+                    cornerRadius={4 * inv}
+                  />
+                  <Group x={gx} y={gy - 22 * inv} scaleX={inv} scaleY={inv}>
+                    <Rect
+                      x={0}
+                      y={0}
+                      width={badgeW}
+                      height={18}
+                      fill="#1D4ED8"
+                      cornerRadius={4}
+                    />
+                    <Text
+                      x={0}
+                      y={4}
+                      width={badgeW}
+                      align="center"
+                      text={badgeText}
+                      fontSize={9.5}
+                      fontFamily="JetBrains Mono, monospace"
+                      fontStyle="600"
+                      fill="#FFFFFF"
+                    />
+                  </Group>
+                </Group>
+              );
+            })()}
+
+            {/* Active Marquee Selection Rectangle */}
+            {marquee && (() => {
+              const minX = Math.min(marquee.start.x, marquee.current.x);
+              const minY = Math.min(marquee.start.y, marquee.current.y);
+              const wM = Math.abs(marquee.current.x - marquee.start.x);
+              const hM = Math.abs(marquee.current.y - marquee.start.y);
+              if (wM * PIXELS_PER_METER * scale < 4 && hM * PIXELS_PER_METER * scale < 4) {
+                return null;
+              }
+              const hitCount = getItemsInMarquee(items, {
+                minX,
+                minY,
+                maxX: minX + wM,
+                maxY: minY + hM,
+              }).length;
+              const rx = metersToPx(minX);
+              const ry = metersToPx(minY);
+              const rw = metersToPx(wM);
+              const rh = metersToPx(hM);
+              const inv = 1 / scale;
+              const countLabel = `${hitCount} ${hitCount === 1 ? 'item' : 'items'}`;
+              const badgeW = Math.max(52, countLabel.length * 6.5 + 12);
+              return (
+                <Group listening={false}>
+                  <Rect
+                    x={rx}
+                    y={ry}
+                    width={rw}
+                    height={rh}
+                    fill="rgba(37, 99, 235, 0.10)"
+                    stroke="#2563EB"
+                    strokeWidth={1.3 * inv}
+                    dash={[5 * inv, 3 * inv]}
+                  />
+                  {hitCount > 0 && (
+                    <Group x={rx + rw - badgeW * inv} y={ry + rh + 6 * inv} scaleX={inv} scaleY={inv}>
+                      <Rect
+                        x={0}
+                        y={0}
+                        width={badgeW}
+                        height={18}
+                        fill="#0F172A"
+                        cornerRadius={4}
+                      />
+                      <Text
+                        x={0}
+                        y={4}
+                        width={badgeW}
+                        align="center"
+                        text={countLabel}
+                        fontSize={9.5}
+                        fontFamily="JetBrains Mono, monospace"
+                        fontStyle="600"
+                        fill="#FFFFFF"
+                      />
+                    </Group>
+                  )}
+                </Group>
+              );
+            })()}
+
+            {/* AutoCAD-style Smart OSNAP Glyphs & Alignment Tracking Guides */}
+            <SnapOverlay snap={activeSnap} scale={scale} />
           </Layer>
         </Stage>
       </div>

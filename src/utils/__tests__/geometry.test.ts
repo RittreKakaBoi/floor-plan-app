@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { LotBoundaryItem, WallItem } from '../../types/floorplan';
+import type { FloorPlanItem, LotBoundaryItem, WallItem } from '../../types/floorplan';
 import {
   computePlanBounds,
   computePolygonArea,
@@ -7,8 +7,12 @@ import {
   computePolygonPerimeter,
   constrainWallAngle,
   findNearestWallEndpoint,
+  getItemsInMarquee,
   getWallAngleDeg,
   getWallLength,
+  resolveDraftEndpoint,
+  resolveSmartSnap,
+  rotateFloorPlanItemsAroundCenter,
   rotatePolygon,
   snapPointToGrid,
   snapPointToNearestWall,
@@ -105,5 +109,165 @@ describe('geometry utilities', () => {
 
     const resized = updatePolygonEdgeLength(rect, 0, 15);
     expect(resized[1]).toEqual({ x: 15, y: 0 });
+  });
+
+  it('resolves drafted endpoints from manual length and angle overrides', () => {
+    const start = { x: 1, y: 2 };
+    const pointer = { x: 4, y: 2 }; // 3m at 0 deg
+
+    // Unlocked returns pointer unchanged
+    expect(resolveDraftEndpoint(start, pointer, null, null)).toEqual(pointer);
+
+    // Length-only override keeps pointer angle (0 deg)
+    expect(resolveDraftEndpoint(start, pointer, 5.5, null)).toEqual({ x: 6.5, y: 2 });
+
+    // Angle-only override keeps pointer distance (3m) at 90 deg
+    expect(resolveDraftEndpoint(start, pointer, null, 90)).toEqual({ x: 1, y: 5 });
+
+    // Both length and angle locked
+    const combined = resolveDraftEndpoint(start, pointer, 10, 36.87);
+    expect(combined.x).toBeCloseTo(9, 1);
+    expect(combined.y).toBeCloseTo(8, 1);
+  });
+
+  it('snaps with AutoCAD OSNAP priority: endpoint, intersection, midpoint, perpendicular, on-wall, and alignment', () => {
+    const walls: WallItem[] = [
+      { id: 'w_horiz', type: 'wall', x1: 0, y1: 0, x2: 10, y2: 0, thickness: 0.2 },
+      { id: 'w_vert', type: 'wall', x1: 3, y1: -2, x2: 3, y2: 4, thickness: 0.2 },
+      { id: 'w_south', type: 'wall', x1: 0, y1: 6, x2: 10, y2: 6, thickness: 0.2 },
+    ];
+
+    // 1. Endpoint
+    const ep = resolveSmartSnap({ x: 0.1, y: 0.08 }, { walls, gridSnap: true, objectSnap: true });
+    expect(ep.kind).toBe('endpoint');
+    expect(ep.point).toEqual({ x: 0, y: 0 });
+
+    // 2. Intersection of w_horiz and w_vert at (3, 0)
+    const inter = resolveSmartSnap(
+      { x: 3.12, y: 0.09 },
+      { walls, gridSnap: true, objectSnap: true }
+    );
+    expect(inter.kind).toBe('intersection');
+    expect(inter.point).toEqual({ x: 3, y: 0 });
+
+    // 3. Midpoint of w_horiz at (5, 0)
+    const mid = resolveSmartSnap({ x: 5.08, y: 0.1 }, { walls, gridSnap: true, objectSnap: true });
+    expect(mid.kind).toBe('midpoint');
+    expect(mid.point).toEqual({ x: 5, y: 0 });
+
+    // 4. Perpendicular drop from anchor (7.3, 0) onto w_south at (7.3, 6)
+    const perp = resolveSmartSnap(
+      { x: 7.42, y: 5.9 },
+      { walls, anchor: { x: 7.3, y: 0 }, gridSnap: true, objectSnap: true }
+    );
+    expect(perp.kind).toBe('perpendicular');
+    expect(perp.point).toEqual({ x: 7.3, y: 6 });
+    expect(perp.guides).toHaveLength(1);
+
+    // 5. Continuous On-Wall snap anywhere along w_horiz (off the 0.5m grid!)
+    const onWall = resolveSmartSnap(
+      { x: 7.23, y: 0.12 },
+      { walls, gridSnap: true, objectSnap: true }
+    );
+    expect(onWall.kind).toBe('nearest-wall');
+    expect(onWall.point.x).toBeCloseTo(7.23, 2);
+    expect(onWall.point.y).toBe(0);
+
+    // 6. Orthogonal alignment tracking from w_vert endpoint (3, 4)
+    const align = resolveSmartSnap(
+      { x: 3.09, y: 8.2 },
+      { walls, gridSnap: true, objectSnap: true }
+    );
+    expect(align.kind).toBe('alignment');
+    expect(align.point.x).toBe(3);
+    expect(align.guides.length).toBeGreaterThanOrEqual(1);
+
+    // 7. When OSNAP is disabled, falls back to 0.5m grid
+    const gridOnly = resolveSmartSnap(
+      { x: 7.23, y: 0.12 },
+      { walls, gridSnap: true, objectSnap: false }
+    );
+    expect(gridOnly.kind).toBe('grid');
+    expect(gridOnly.point).toEqual({ x: 7, y: 0 });
+  });
+
+  it('locks dragged endpoints collinearly along extensionAxis and intersects crossing walls', () => {
+    const walls: WallItem[] = [
+      { id: 'w_target', type: 'wall', x1: 8, y1: -2, x2: 8, y2: 10, thickness: 0.2 },
+    ];
+    // Extending a 45° diagonal line from (0, 0)
+    const axis = { origin: { x: 0, y: 0 }, angleRad: Math.PI / 4 };
+
+    // Drag slightly off-axis near (4.1, 3.95) -> locks collinearly at 45°
+    const ext = resolveSmartSnap(
+      { x: 4.1, y: 3.95 },
+      { walls, anchor: { x: 0, y: 0 }, extensionAxis: axis, gridSnap: true, objectSnap: true }
+    );
+    expect(ext.kind).toBe('extension');
+    expect(ext.point.x).toBeCloseTo(ext.point.y, 2);
+
+    // Drag along 45° ray until near vertical wall x=8 -> snaps to exact ray intersection (8, 8)
+    const rayHit = resolveSmartSnap(
+      { x: 7.92, y: 8.08 },
+      { walls, anchor: { x: 0, y: 0 }, extensionAxis: axis, gridSnap: true, objectSnap: true }
+    );
+    expect(rayHit.kind).toBe('intersection');
+    expect(rayHit.point).toEqual({ x: 8, y: 8 });
+  });
+
+  it('selects objects touched by marquee rectangle without grabbing surrounding lot interior', () => {
+    const items: FloorPlanItem[] = [
+      {
+        id: 'lot_outer',
+        type: 'lot-boundary',
+        points: [
+          { x: -2, y: -2 },
+          { x: 12, y: -2 },
+          { x: 12, y: 10 },
+          { x: -2, y: 10 },
+        ],
+        label: 'Lot',
+        showEdgeLengths: true,
+        showArea: true,
+      },
+      { id: 'w1', type: 'wall', x1: 0, y1: 0, x2: 6, y2: 0, thickness: 0.15 },
+      {
+        id: 'sofa_1',
+        type: 'furniture',
+        kind: 'sofa',
+        x: 2.5,
+        y: 2,
+        width: 2.2,
+        height: 0.95,
+        rotation: 0,
+        label: 'Sofa',
+      },
+      {
+        id: 'bed_1',
+        type: 'furniture',
+        kind: 'bed',
+        x: 8,
+        y: 6,
+        width: 1.6,
+        height: 2,
+        rotation: 0,
+        label: 'Bed',
+      },
+    ];
+
+    // Marquee inside the lot enclosing sofa and crossing w1 — should NOT grab lot_outer or bed_1
+    const hits = getItemsInMarquee(items, { minX: 1, minY: -0.5, maxX: 4, maxY: 3 });
+    expect(hits).toEqual(['w1', 'sofa_1']);
+
+    // Marquee touching the outer lot edge SHOULD include lot_outer
+    const edgeHits = getItemsInMarquee(items, { minX: -3, minY: 2, maxX: -1, maxY: 4 });
+    expect(edgeHits).toEqual(['lot_outer']);
+
+    // Rigid group rotation rotates both items 90° around their shared center
+    const rotated = rotateFloorPlanItemsAroundCenter(items, ['sofa_1', 'bed_1'], 90);
+    const sofaRot = rotated.find((i) => i.id === 'sofa_1');
+    const bedRot = rotated.find((i) => i.id === 'bed_1');
+    expect(sofaRot?.type === 'furniture' && sofaRot.rotation).toBe(90);
+    expect(bedRot?.type === 'furniture' && bedRot.rotation).toBe(90);
   });
 });

@@ -14,11 +14,13 @@ import {
 interface FurnitureShapeProps {
   item: FurnitureItem;
   isSelected: boolean;
+  isMultiSelected: boolean;
   isSelectMode: boolean;
   snapToGrid: boolean;
-  onSelect: () => void;
+  onSelect: (additive: boolean) => void;
   onDragStartSnapshot: () => void;
   onUpdateLive: (updater: (item: FurnitureItem) => FurnitureItem) => void;
+  onGroupDragMove?: (dxMeters: number, dyMeters: number) => void;
   onCommitSnapshot: () => void;
   registerNode?: (id: string, node: Konva.Group | null) => void;
 }
@@ -27,14 +29,17 @@ export const FurnitureShape: React.FC<FurnitureShapeProps> = React.memo(
   ({
     item,
     isSelected,
+    isMultiSelected,
     isSelectMode,
     snapToGrid,
     onSelect,
     onDragStartSnapshot,
     onUpdateLive,
+    onGroupDragMove,
     onCommitSnapshot,
     registerNode,
   }) => {
+    const dragStartOriginRef = React.useRef<{ x: number; y: number } | null>(null);
     const x = metersToPx(item.x);
     const y = metersToPx(item.y);
     const w = Math.max(24, metersToPx(item.width));
@@ -51,7 +56,13 @@ export const FurnitureShape: React.FC<FurnitureShapeProps> = React.memo(
       const useSnap = snapToGrid && !e.evt.altKey;
       const snapped = snapPointToGrid(rawPt, useSnap, 0.25);
       e.target.position({ x: metersToPx(snapped.x), y: metersToPx(snapped.y) });
-      onUpdateLive((f) => ({ ...f, x: snapped.x, y: snapped.y }));
+      if (isMultiSelected && onGroupDragMove && dragStartOriginRef.current) {
+        const dx = roundToPrecision(snapped.x - dragStartOriginRef.current.x, 3);
+        const dy = roundToPrecision(snapped.y - dragStartOriginRef.current.y, 3);
+        onGroupDragMove(dx, dy);
+      } else {
+        onUpdateLive((f) => ({ ...f, x: snapped.x, y: snapped.y }));
+      }
     };
 
     const handleTransformEnd = (e: Konva.KonvaEventObject<Event>) => {
@@ -295,19 +306,23 @@ export const FurnitureShape: React.FC<FurnitureShapeProps> = React.memo(
         onClick={(e) => {
           if (!isSelectMode) return;
           e.cancelBubble = true;
-          onSelect();
+          onSelect(e.evt.shiftKey || e.evt.ctrlKey || e.evt.metaKey);
         }}
         onTap={(e) => {
           if (!isSelectMode) return;
           e.cancelBubble = true;
-          onSelect();
+          onSelect(false);
         }}
         onDragStart={() => {
-          onSelect();
+          dragStartOriginRef.current = { x: item.x, y: item.y };
+          if (!isSelected) onSelect(false);
           onDragStartSnapshot();
         }}
         onDragMove={handleDragMove}
-        onDragEnd={() => onCommitSnapshot()}
+        onDragEnd={() => {
+          dragStartOriginRef.current = null;
+          onCommitSnapshot();
+        }}
         onTransformStart={() => onDragStartSnapshot()}
         onTransformEnd={handleTransformEnd}
       >
