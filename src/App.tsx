@@ -76,6 +76,8 @@ export function App() {
     null
   );
   const [isRotateBarOpen, setIsRotateBarOpen] = useState(false);
+  const [rotateBasePoint, setRotateBasePoint] = useState<Point2D | null>(null);
+  const [liveRotateDelta, setLiveRotateDelta] = useState<number | null>(null);
   const [rotationSnapStep, setRotationSnapStep] = useState<RotationSnapStep>(15);
   const [bearingModal, setBearingModal] = useState<BearingModalState>({
     open: false,
@@ -90,25 +92,71 @@ export function App() {
     }, 3200);
   }, []);
 
+  const handleCloseRotateBar = useCallback(() => {
+    canvasRef.current?.cancelRotatePreview();
+    setIsRotateBarOpen(false);
+    setRotateBasePoint(null);
+    setLiveRotateDelta(null);
+  }, []);
+
+  const handleToggleRotateBar = useCallback(() => {
+    if (isRotateBarOpen) {
+      handleCloseRotateBar();
+    } else if (selectedIds.length > 0) {
+      canvasRef.current?.cancelActiveDraft();
+      setTool('select');
+      setRotateBasePoint(null);
+      setLiveRotateDelta(null);
+      setIsRotateBarOpen(true);
+    }
+  }, [handleCloseRotateBar, isRotateBarOpen, selectedIds.length, setTool]);
+
+  const handleResetRotateBasePoint = useCallback(() => {
+    canvasRef.current?.cancelRotatePreview();
+    setRotateBasePoint(null);
+    setLiveRotateDelta(null);
+  }, []);
+
   const handleSelectTool = useCallback(
     (tool: Parameters<typeof setTool>[0]) => {
+      if (isRotateBarOpen) {
+        handleCloseRotateBar();
+      }
       canvasRef.current?.cancelActiveDraft();
       setTool(tool);
     },
-    [setTool]
+    [handleCloseRotateBar, isRotateBarOpen, setTool]
   );
 
   const handleRotateSelectedByDelta = useCallback(
     (deltaDeg: number) => {
       if (selectedIds.length === 0 || !Number.isFinite(deltaDeg) || deltaDeg === 0) return;
-      rotateItems(selectedIds, deltaDeg);
+      // Restore any uncommitted live mouse sweep before applying exact numeric angle around pivot
+      canvasRef.current?.cancelRotatePreview();
+      setLiveRotateDelta(null);
+      rotateItems(selectedIds, deltaDeg, rotateBasePoint ?? undefined);
+      const sign = deltaDeg > 0 ? '+' : '';
+      const pivotNote = rotateBasePoint ? ' around base point' : '';
+      showToast(
+        'success',
+        `Rotated ${selectedIds.length > 1 ? `${selectedIds.length} objects` : 'object'} by ${sign}${deltaDeg}°${pivotNote}`
+      );
+    },
+    [rotateBasePoint, rotateItems, selectedIds, showToast]
+  );
+
+  const handleCommitBasePointRotate = useCallback(
+    (deltaDeg: number) => {
+      setRotateBasePoint(null);
+      setLiveRotateDelta(null);
+      setIsRotateBarOpen(false);
       const sign = deltaDeg > 0 ? '+' : '';
       showToast(
         'success',
-        `Rotated ${selectedIds.length > 1 ? `${selectedIds.length} objects` : 'object'} by ${sign}${deltaDeg}°`
+        `Rotated ${selectedIds.length > 1 ? `${selectedIds.length} objects` : 'object'} by ${sign}${deltaDeg}° around base point`
       );
     },
-    [rotateItems, selectedIds, showToast]
+    [selectedIds.length, showToast]
   );
 
   const handleSetSelectedAbsoluteAngle = useCallback(
@@ -261,7 +309,7 @@ export function App() {
 
       if (e.key === 'Escape' && isRotateBarOpen) {
         e.preventDefault();
-        setIsRotateBarOpen(false);
+        handleCloseRotateBar();
         return;
       }
 
@@ -356,6 +404,7 @@ export function App() {
     bearingModal.open,
     deleteItems,
     duplicateItems,
+    handleCloseRotateBar,
     handleSelectTool,
     isRotateBarOpen,
     redo,
@@ -439,7 +488,7 @@ export function App() {
         onPlanNameChange={setPlanName}
         onUndo={undo}
         onRedo={redo}
-        onToggleRotateBar={() => setIsRotateBarOpen((prev) => !prev)}
+        onToggleRotateBar={handleToggleRotateBar}
         onToggleSnap={toggleSnap}
         onToggleObjectSnap={toggleObjectSnap}
         onToggleDimensions={toggleDimensions}
@@ -469,6 +518,11 @@ export function App() {
             objectSnap={state.objectSnap}
             showDimensions={state.showDimensions}
             rotationSnapStep={rotationSnapStep}
+            isRotateMode={isRotateBarOpen && selectedItems.length > 0}
+            rotateBasePoint={rotateBasePoint}
+            onSetRotateBasePoint={setRotateBasePoint}
+            onRotateLiveDeltaChange={setLiveRotateDelta}
+            onCommitBasePointRotate={handleCommitBasePointRotate}
             onSelectItems={selectItems}
             onToggleSelectItem={toggleSelectItem}
             onAddSelectItems={addSelectItems}
@@ -486,11 +540,14 @@ export function App() {
           {isRotateBarOpen && selectedItems.length > 0 && (
             <RotateControlBar
               selectedItems={selectedItems}
+              basePoint={rotateBasePoint}
+              liveDeltaDeg={liveRotateDelta}
               rotationSnapStep={rotationSnapStep}
               onChangeRotationSnapStep={setRotationSnapStep}
               onRotateByDelta={handleRotateSelectedByDelta}
               onSetAbsoluteAngle={handleSetSelectedAbsoluteAngle}
-              onClose={() => setIsRotateBarOpen(false)}
+              onResetBasePoint={handleResetRotateBasePoint}
+              onClose={handleCloseRotateBar}
             />
           )}
 

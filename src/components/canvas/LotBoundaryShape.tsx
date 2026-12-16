@@ -35,6 +35,7 @@ interface LotBoundaryShapeProps {
     anchor: Point2D | null,
     modifiers: { altKey: boolean; shiftKey: boolean }
   ) => Point2D;
+  onSnapMoveDelta?: (rawDx: number, rawDy: number, altKey: boolean) => { dx: number; dy: number };
   onClearSnap?: () => void;
 }
 
@@ -54,6 +55,7 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
     onGroupDragEnd,
     onCommitSnapshot,
     onSnapCorner,
+    onSnapMoveDelta,
     onClearSnap,
   }) => {
     if (lot.points.length < 3) return null;
@@ -84,34 +86,35 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
       onDragStartSnapshot();
     };
 
-    const handleBodyDragMove = (e: Konva.KonvaEventObject<DragEvent>) => {
-      if (!isMultiSelected || !onGroupDragMove) return;
-      const dxMeters = pxToMeters(e.target.x());
-      const dyMeters = pxToMeters(e.target.y());
-      const useSnap = snapToGrid && !e.evt.altKey;
+    const resolveBodyDelta = (rawDx: number, rawDy: number, altKey: boolean) => {
+      if (onSnapMoveDelta) {
+        return onSnapMoveDelta(rawDx, rawDy, altKey);
+      }
+      const useSnap = snapToGrid && !altKey;
       const anchor = lot.points[0];
-      const snappedAnchor = snapPointToGrid(
-        { x: anchor.x + dxMeters, y: anchor.y + dyMeters },
-        useSnap
-      );
-      const deltaX = roundToPrecision(snappedAnchor.x - anchor.x, 3);
-      const deltaY = roundToPrecision(snappedAnchor.y - anchor.y, 3);
-      onGroupDragMove(deltaX, deltaY);
+      const snappedAnchor = snapPointToGrid({ x: anchor.x + rawDx, y: anchor.y + rawDy }, useSnap);
+      return {
+        dx: roundToPrecision(snappedAnchor.x - anchor.x, 3),
+        dy: roundToPrecision(snappedAnchor.y - anchor.y, 3),
+      };
+    };
+
+    const handleBodyDragMove = (e: Konva.KonvaEventObject<DragEvent>) => {
+      const rawDx = pxToMeters(e.target.x());
+      const rawDy = pxToMeters(e.target.y());
+      const { dx, dy } = resolveBodyDelta(rawDx, rawDy, e.evt.altKey);
+      e.target.position({ x: metersToPx(dx), y: metersToPx(dy) });
+      if (isMultiSelected && onGroupDragMove) {
+        onGroupDragMove(dx, dy);
+      }
     };
 
     const handleBodyDragEnd = (e: Konva.KonvaEventObject<DragEvent>) => {
-      const dxMeters = pxToMeters(e.target.x());
-      const dyMeters = pxToMeters(e.target.y());
+      const rawDx = pxToMeters(e.target.x());
+      const rawDy = pxToMeters(e.target.y());
       e.target.position({ x: 0, y: 0 });
-
-      const useSnap = snapToGrid && !e.evt.altKey;
-      const anchor = lot.points[0];
-      const snappedAnchor = snapPointToGrid(
-        { x: anchor.x + dxMeters, y: anchor.y + dyMeters },
-        useSnap
-      );
-      const deltaX = roundToPrecision(snappedAnchor.x - anchor.x, 3);
-      const deltaY = roundToPrecision(snappedAnchor.y - anchor.y, 3);
+      const { dx: deltaX, dy: deltaY } = resolveBodyDelta(rawDx, rawDy, e.evt.altKey);
+      onClearSnap?.();
 
       if (isMultiSelected && onGroupDragEnd) {
         onGroupDragEnd(deltaX, deltaY);

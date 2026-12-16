@@ -671,6 +671,8 @@ interface FurnitureShapeProps {
   onDragStartSnapshot: () => void;
   onUpdateLive: (updater: (item: FurnitureItem) => FurnitureItem) => void;
   onGroupDragMove?: (dxMeters: number, dyMeters: number) => void;
+  onSnapMoveDelta?: (rawDx: number, rawDy: number, altKey: boolean) => { dx: number; dy: number };
+  onClearSnap?: () => void;
   onCommitSnapshot: () => void;
   registerNode?: (id: string, node: Konva.Group | null) => void;
 }
@@ -686,6 +688,8 @@ export const FurnitureShape: React.FC<FurnitureShapeProps> = React.memo(
     onDragStartSnapshot,
     onUpdateLive,
     onGroupDragMove,
+    onSnapMoveDelta,
+    onClearSnap,
     onCommitSnapshot,
     registerNode,
   }) => {
@@ -694,19 +698,39 @@ export const FurnitureShape: React.FC<FurnitureShapeProps> = React.memo(
     const y = metersToPx(item.y);
 
     const handleDragMove = (e: Konva.KonvaEventObject<DragEvent>) => {
+      const origin = dragStartOriginRef.current ?? { x: item.x, y: item.y };
       const rawPt = {
         x: pxToMeters(e.target.x()),
         y: pxToMeters(e.target.y()),
       };
-      const useSnap = snapToGrid && !e.evt.altKey;
-      const snapped = snapPointToGrid(rawPt, useSnap, 0.25);
-      e.target.position({ x: metersToPx(snapped.x), y: metersToPx(snapped.y) });
+      const rawDx = rawPt.x - origin.x;
+      const rawDy = rawPt.y - origin.y;
+
+      let nextX: number;
+      let nextY: number;
+      let dx: number;
+      let dy: number;
+
+      if (onSnapMoveDelta) {
+        const snappedDelta = onSnapMoveDelta(rawDx, rawDy, e.evt.altKey);
+        dx = snappedDelta.dx;
+        dy = snappedDelta.dy;
+        nextX = roundToPrecision(origin.x + dx, 3);
+        nextY = roundToPrecision(origin.y + dy, 3);
+      } else {
+        const useSnap = snapToGrid && !e.evt.altKey;
+        const snapped = snapPointToGrid(rawPt, useSnap, 0.25);
+        nextX = snapped.x;
+        nextY = snapped.y;
+        dx = roundToPrecision(snapped.x - origin.x, 3);
+        dy = roundToPrecision(snapped.y - origin.y, 3);
+      }
+
+      e.target.position({ x: metersToPx(nextX), y: metersToPx(nextY) });
       if (isMultiSelected && onGroupDragMove && dragStartOriginRef.current) {
-        const dx = roundToPrecision(snapped.x - dragStartOriginRef.current.x, 3);
-        const dy = roundToPrecision(snapped.y - dragStartOriginRef.current.y, 3);
         onGroupDragMove(dx, dy);
       } else {
-        onUpdateLive((f) => ({ ...f, x: snapped.x, y: snapped.y }));
+        onUpdateLive((f) => ({ ...f, x: nextX, y: nextY }));
       }
     };
 
@@ -759,6 +783,7 @@ export const FurnitureShape: React.FC<FurnitureShapeProps> = React.memo(
         onDragMove={handleDragMove}
         onDragEnd={() => {
           dragStartOriginRef.current = null;
+          onClearSnap?.();
           onCommitSnapshot();
         }}
         onTransformStart={() => onDragStartSnapshot()}

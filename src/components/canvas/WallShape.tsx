@@ -35,6 +35,7 @@ interface WallShapeProps {
     modifiers: { altKey: boolean; shiftKey: boolean },
     extensionAxis: ExtensionAxis | null
   ) => Point2D;
+  onSnapMoveDelta?: (rawDx: number, rawDy: number, altKey: boolean) => { dx: number; dy: number };
   onClearSnap?: () => void;
 }
 
@@ -54,6 +55,7 @@ export const WallShape: React.FC<WallShapeProps> = React.memo(
     onGroupDragEnd,
     onCommitSnapshot,
     onSnapEndpoint,
+    onSnapMoveDelta,
     onClearSnap,
   }) => {
     const [isWallHovered, setIsWallHovered] = useState(false);
@@ -102,32 +104,34 @@ export const WallShape: React.FC<WallShapeProps> = React.memo(
       onDragStartSnapshot();
     };
 
+    const resolveBodyDelta = (rawDx: number, rawDy: number, altKey: boolean) => {
+      if (onSnapMoveDelta) {
+        return onSnapMoveDelta(rawDx, rawDy, altKey);
+      }
+      const useSnap = snapToGrid && !altKey;
+      const snappedStart = snapPointToGrid({ x: wall.x1 + rawDx, y: wall.y1 + rawDy }, useSnap);
+      return {
+        dx: roundToPrecision(snappedStart.x - wall.x1, 3),
+        dy: roundToPrecision(snappedStart.y - wall.y1, 3),
+      };
+    };
+
     const handleBodyDragMove = (e: Konva.KonvaEventObject<DragEvent>) => {
-      if (!isMultiSelected || !onGroupDragMove) return;
-      const dxMeters = pxToMeters(e.target.x());
-      const dyMeters = pxToMeters(e.target.y());
-      const useSnap = snapToGrid && !e.evt.altKey;
-      const snappedStart = snapPointToGrid(
-        { x: wall.x1 + dxMeters, y: wall.y1 + dyMeters },
-        useSnap
-      );
-      const deltaX = roundToPrecision(snappedStart.x - wall.x1, 3);
-      const deltaY = roundToPrecision(snappedStart.y - wall.y1, 3);
-      onGroupDragMove(deltaX, deltaY);
+      const rawDx = pxToMeters(e.target.x());
+      const rawDy = pxToMeters(e.target.y());
+      const { dx, dy } = resolveBodyDelta(rawDx, rawDy, e.evt.altKey);
+      e.target.position({ x: metersToPx(dx), y: metersToPx(dy) });
+      if (isMultiSelected && onGroupDragMove) {
+        onGroupDragMove(dx, dy);
+      }
     };
 
     const handleBodyDragEnd = (e: Konva.KonvaEventObject<DragEvent>) => {
-      const dxMeters = pxToMeters(e.target.x());
-      const dyMeters = pxToMeters(e.target.y());
+      const rawDx = pxToMeters(e.target.x());
+      const rawDy = pxToMeters(e.target.y());
       e.target.position({ x: 0, y: 0 });
-
-      const useSnap = snapToGrid && !e.evt.altKey;
-      const snappedStart = snapPointToGrid(
-        { x: wall.x1 + dxMeters, y: wall.y1 + dyMeters },
-        useSnap
-      );
-      const deltaX = roundToPrecision(snappedStart.x - wall.x1, 3);
-      const deltaY = roundToPrecision(snappedStart.y - wall.y1, 3);
+      const { dx: deltaX, dy: deltaY } = resolveBodyDelta(rawDx, rawDy, e.evt.altKey);
+      onClearSnap?.();
 
       if (isMultiSelected && onGroupDragEnd) {
         onGroupDragEnd(deltaX, deltaY);

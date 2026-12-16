@@ -20,6 +20,8 @@ interface RoomLabelShapeProps {
   onDragStartSnapshot: () => void;
   onUpdateLive: (updater: (item: RoomLabelItem) => RoomLabelItem) => void;
   onGroupDragMove?: (dxMeters: number, dyMeters: number) => void;
+  onSnapMoveDelta?: (rawDx: number, rawDy: number, altKey: boolean) => { dx: number; dy: number };
+  onClearSnap?: () => void;
   onCommitSnapshot: () => void;
   onRequestEdit?: () => void;
   registerNode?: (id: string, node: Konva.Group | null) => void;
@@ -36,6 +38,8 @@ export const RoomLabelShape: React.FC<RoomLabelShapeProps> = React.memo(
     onDragStartSnapshot,
     onUpdateLive,
     onGroupDragMove,
+    onSnapMoveDelta,
+    onClearSnap,
     onCommitSnapshot,
     onRequestEdit,
     registerNode,
@@ -48,18 +52,35 @@ export const RoomLabelShape: React.FC<RoomLabelShapeProps> = React.memo(
     const boxH = hasSub ? label.fontSize * 2.45 + 10 : label.fontSize * 1.55 + 8;
 
     const handleDragMove = (e: Konva.KonvaEventObject<DragEvent>) => {
+      const origin = dragStartOriginRef.current ?? { x: label.x, y: label.y };
       const rawPt = {
         x: pxToMeters(e.target.x()),
         y: pxToMeters(e.target.y()),
       };
-      const snapped = snapPointToGrid(rawPt, snapToGrid && !e.evt.altKey, 0.25);
-      e.target.position({ x: metersToPx(snapped.x), y: metersToPx(snapped.y) });
+      let nextX: number;
+      let nextY: number;
+      let dx: number;
+      let dy: number;
+
+      if (onSnapMoveDelta) {
+        const snappedDelta = onSnapMoveDelta(rawPt.x - origin.x, rawPt.y - origin.y, e.evt.altKey);
+        dx = snappedDelta.dx;
+        dy = snappedDelta.dy;
+        nextX = roundToPrecision(origin.x + dx, 3);
+        nextY = roundToPrecision(origin.y + dy, 3);
+      } else {
+        const snapped = snapPointToGrid(rawPt, snapToGrid && !e.evt.altKey, 0.25);
+        nextX = snapped.x;
+        nextY = snapped.y;
+        dx = roundToPrecision(snapped.x - origin.x, 3);
+        dy = roundToPrecision(snapped.y - origin.y, 3);
+      }
+
+      e.target.position({ x: metersToPx(nextX), y: metersToPx(nextY) });
       if (isMultiSelected && onGroupDragMove && dragStartOriginRef.current) {
-        const dx = roundToPrecision(snapped.x - dragStartOriginRef.current.x, 3);
-        const dy = roundToPrecision(snapped.y - dragStartOriginRef.current.y, 3);
         onGroupDragMove(dx, dy);
       } else {
-        onUpdateLive((l) => ({ ...l, x: snapped.x, y: snapped.y }));
+        onUpdateLive((l) => ({ ...l, x: nextX, y: nextY }));
       }
     };
 
@@ -108,6 +129,7 @@ export const RoomLabelShape: React.FC<RoomLabelShapeProps> = React.memo(
         onDragMove={handleDragMove}
         onDragEnd={() => {
           dragStartOriginRef.current = null;
+          onClearSnap?.();
           onCommitSnapshot();
         }}
         onTransformStart={() => onDragStartSnapshot()}

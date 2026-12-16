@@ -40,7 +40,9 @@ import {
   PIXELS_PER_METER,
   pxToMeters,
   resolveDraftEndpoint,
+  resolveSmartMoveSnap,
   resolveSmartSnap,
+  rotateFloorPlanItemsAroundPoint,
   roundToPrecision,
   snapAngleToStep,
   snapPointToGrid,
@@ -70,6 +72,7 @@ export interface FloorPlanCanvasHandle {
   fitToView: (overrideItems?: FloorPlanItem[]) => void;
   exportPng: (planName: string) => boolean;
   cancelActiveDraft: () => void;
+  cancelRotatePreview: () => void;
   finishLotDraft: () => boolean;
   popLotDraftVertex: () => boolean;
 }
@@ -83,6 +86,11 @@ interface FloorPlanCanvasProps {
   objectSnap: boolean;
   showDimensions: boolean;
   rotationSnapStep?: number;
+  isRotateMode?: boolean;
+  rotateBasePoint?: Point2D | null;
+  onSetRotateBasePoint?: (pt: Point2D | null) => void;
+  onRotateLiveDeltaChange?: (deltaDeg: number | null) => void;
+  onCommitBasePointRotate?: (deltaDeg: number, basePoint: Point2D) => void;
   onSelectItems: (ids: string[]) => void;
   onToggleSelectItem: (id: string) => void;
   onAddSelectItems: (ids: string[]) => void;
@@ -122,6 +130,11 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       objectSnap,
       showDimensions,
       rotationSnapStep = 15,
+      isRotateMode = false,
+      rotateBasePoint = null,
+      onSetRotateBasePoint,
+      onRotateLiveDeltaChange,
+      onCommitBasePointRotate,
       onSelectItems,
       onToggleSelectItem,
       onAddSelectItems,
@@ -146,6 +159,10 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
     const nodeMapRef = useRef<Map<string, Konva.Group>>(new Map());
     const dragSnapshotRef = useRef<FloorPlanItem[] | null>(null);
     const hasInitialFitRef = useRef(false);
+
+    // Interactive Base-Point Rotate refs & live preview state
+    const rotateOriginSnapshotRef = useRef<FloorPlanItem[] | null>(null);
+    const rotateRefAngleDegRef = useRef<number>(0);
 
     const [viewport, setViewport] = useState({ width: 900, height: 640 });
     const [stagePos, setStagePos] = useState({ x: 140, y: 110 });
@@ -178,6 +195,15 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
     // Active AutoCAD-style OSNAP / alignment tracking feedback
     const [activeSnap, setActiveSnap] = useState<SnapResult | null>(null);
 
+    // Interactive Base-Point Rotate hover & live sweep overlay
+    const [rotateCursorWorld, setRotateCursorWorld] = useState<Point2D | null>(null);
+    const [rotateLivePreview, setRotateLivePreview] = useState<{
+      deltaDeg: number;
+      cursorPt: Point2D;
+      snapped: boolean;
+      refAngleDeg: number;
+    } | null>(null);
+
     // Live floating angle readout while dragging Konva's rotation handle
     const [liveRotationBadge, setLiveRotationBadge] = useState<{
       x: number;
@@ -190,6 +216,8 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       () => getRotationSnapArray(rotationSnapStep),
       [rotationSnapStep]
     );
+
+    const isSelectInteractive = activeTool === 'select' && !isRotateMode;
 
     const parsedDraftLength = useMemo(() => {
       const trimmed = draftLengthInput.trim();
@@ -315,7 +343,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       const tr = transformerRef.current;
       if (!tr) return;
       if (
-        activeTool === 'select' &&
+        isSelectInteractive &&
         selectedItem &&
         selectedItem.type !== 'wall' &&
         selectedItem.type !== 'lot-boundary'
@@ -329,7 +357,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       }
       tr.nodes([]);
       tr.getLayer()?.batchDraw();
-    }, [selectedItem, activeTool, items]);
+    }, [selectedItem, isSelectInteractive, items]);
 
     const applyZoomAroundPoint = useCallback(
       (nextScaleRaw: number, centerX: number, centerY: number) => {
@@ -474,6 +502,15 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
           clearDraftOverrides();
           setGhost(null);
         },
+        cancelRotatePreview: () => {
+          if (rotateOriginSnapshotRef.current) {
+            onReplaceItemsLive(rotateOriginSnapshotRef.current);
+            rotateOriginSnapshotRef.current = null;
+          }
+          setRotateLivePreview(null);
+          setRotateCursorWorld(null);
+          setActiveSnap(null);
+        },
         finishLotDraft: () => commitLotDraft(lotDraftPoints),
         popLotDraftVertex: () => {
           if (lotDraftPoints.length === 0) return false;
@@ -559,6 +596,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
         fitToView,
         items,
         lotDraftPoints,
+        onReplaceItemsLive,
         scale,
         viewport.height,
         viewport.width,
@@ -603,6 +641,37 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       [lotBoundaries, objectSnap, scale, snapToGrid, walls]
     );
 
+    const handleSnapMoveDelta = useCallback(
+      (
+        draggedId: string,
+        rawDx: number,
+        rawDy: number,
+        altKey: boolean,
+        gridStep: number
+      ): { dx: number; dy: number } => {
+        const base = dragSnapshotRef.current ?? items;
+        const movingIds =
+          selectedIdSet.has(draggedId) && selectedIds.length > 1
+            ? selectedIds
+            : [draggedId];
+        const res = resolveSmartMoveSnap(
+          base,
+          movingIds,
+          { dx: rawDx, dy: rawDy },
+          {
+            gridSnap: snapToGrid,
+            objectSnap,
+            disableAll: altKey,
+            scale,
+            gridStep,
+          }
+        );
+        setActiveSnap(res.snap);
+        return { dx: res.dx, dy: res.dy };
+      },
+      [items, objectSnap, scale, selectedIdSet, selectedIds, snapToGrid]
+    );
+
     const handleShapeSelect = useCallback(
       (id: string, additive: boolean) => {
         if (additive) {
@@ -619,6 +688,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
     }, [items]);
 
     const handleCommitSnapshot = useCallback(() => {
+      setActiveSnap(null);
       if (dragSnapshotRef.current) {
         onCommitLiveSnapshot(dragSnapshotRef.current);
         dragSnapshotRef.current = null;
@@ -667,8 +737,20 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       const stage = stageRef.current;
       if (!stage) return;
 
-      // Right-click finishes active wall chain or closes lot boundary
+      // Right-click finishes active wall chain, closes lot boundary, or cancels active rotate preview
       if (e.evt.button === 2) {
+        if (isRotateMode) {
+          if (rotateOriginSnapshotRef.current) {
+            onReplaceItemsLive(rotateOriginSnapshotRef.current);
+            rotateOriginSnapshotRef.current = null;
+          }
+          setRotateLivePreview(null);
+          setRotateCursorWorld(null);
+          setActiveSnap(null);
+          onRotateLiveDeltaChange?.(null);
+          onSetRotateBasePoint?.(null);
+          return;
+        }
         if (wallDraftStart) {
           setWallDraftStart(null);
           setWallDraftEnd(null);
@@ -701,6 +783,50 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
 
       const worldPt = getPointerWorldMeters();
       if (!worldPt) return;
+
+      // Interactive AutoCAD-style Base-Point Rotate Mode
+      if (isRotateMode) {
+        if (!rotateBasePoint) {
+          const snapRes = runSmartSnap(worldPt, { disableAll: e.evt.altKey });
+          const basePt = snapRes.point;
+          rotateOriginSnapshotRef.current = items;
+
+          // Reference ray points from basePt toward selection center (or East 0° if pivot is at center)
+          const selBounds = computePlanBounds(selectedItems, 0);
+          let refAngleDeg = 0;
+          if (selBounds) {
+            const cx = (selBounds.minX + selBounds.maxX) / 2;
+            const cy = (selBounds.minY + selBounds.maxY) / 2;
+            if (Math.hypot(cx - basePt.x, cy - basePt.y) >= 0.08) {
+              refAngleDeg = (Math.atan2(cy - basePt.y, cx - basePt.x) * 180) / Math.PI;
+            }
+          }
+          rotateRefAngleDegRef.current = refAngleDeg;
+          setActiveSnap(null);
+          setRotateCursorWorld(null);
+          setRotateLivePreview({ deltaDeg: 0, cursorPt: basePt, snapped: true, refAngleDeg });
+          onSetRotateBasePoint?.(basePt);
+          onRotateLiveDeltaChange?.(0);
+          return;
+        }
+
+        // Click #2: Commit the live rotated preview around rotateBasePoint into Undo history
+        const snapshot = rotateOriginSnapshotRef.current;
+        const appliedDelta = rotateLivePreview?.deltaDeg ?? 0;
+        rotateOriginSnapshotRef.current = null;
+        setRotateLivePreview(null);
+        setRotateCursorWorld(null);
+        setActiveSnap(null);
+        onRotateLiveDeltaChange?.(null);
+
+        if (snapshot && Math.abs(appliedDelta) >= 0.05) {
+          onCommitLiveSnapshot(snapshot);
+          onCommitBasePointRotate?.(appliedDelta, rotateBasePoint);
+        } else {
+          onSetRotateBasePoint?.(null);
+        }
+        return;
+      }
 
       // Marquee rectangle selection when left-dragging on empty canvas in Select mode
       if (activeTool === 'select' && clickedEmpty) {
@@ -893,8 +1019,72 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       if (!worldPt) return;
       onCursorMove({ x: roundToPrecision(worldPt.x, 2), y: roundToPrecision(worldPt.y, 2) });
 
+      // While dragging a shape or endpoint, its own dragmove handler owns activeSnap feedback
+      if (dragSnapshotRef.current) return;
+
       if (marquee) {
         setMarquee((prev) => (prev ? { ...prev, current: worldPt } : null));
+        return;
+      }
+
+      if (isRotateMode) {
+        if (!rotateBasePoint) {
+          const snapRes = runSmartSnap(worldPt, { disableAll: e.evt.altKey });
+          setActiveSnap(snapRes);
+          setRotateCursorWorld(snapRes.point);
+          return;
+        }
+
+        setActiveSnap(null);
+        // Capture snapshot lazily if user applied a numeric rotation and then started sweeping again
+        if (!rotateOriginSnapshotRef.current) {
+          rotateOriginSnapshotRef.current = items;
+          const selBounds = computePlanBounds(selectedItems, 0);
+          let refAngleDeg = 0;
+          if (selBounds) {
+            const cx = (selBounds.minX + selBounds.maxX) / 2;
+            const cy = (selBounds.minY + selBounds.maxY) / 2;
+            if (Math.hypot(cx - rotateBasePoint.x, cy - rotateBasePoint.y) >= 0.08) {
+              refAngleDeg =
+                (Math.atan2(cy - rotateBasePoint.y, cx - rotateBasePoint.x) * 180) / Math.PI;
+            }
+          }
+          rotateRefAngleDegRef.current = refAngleDeg;
+        }
+
+        if (Math.hypot(worldPt.x - rotateBasePoint.x, worldPt.y - rotateBasePoint.y) < 0.06) {
+          return;
+        }
+
+        const cursorAngleDeg =
+          (Math.atan2(worldPt.y - rotateBasePoint.y, worldPt.x - rotateBasePoint.x) * 180) /
+          Math.PI;
+        const rawDelta =
+          (((cursorAngleDeg - rotateRefAngleDegRef.current) % 360) + 540) % 360 - 180;
+
+        const activeStep = e.evt.altKey ? 0 : e.evt.shiftKey ? 45 : rotationSnapStep;
+        let appliedDelta = roundToPrecision(rawDelta, 1);
+        let snapped = false;
+        if (activeStep > 0) {
+          appliedDelta = Math.round(rawDelta / activeStep) * activeStep;
+          if (appliedDelta === -180) appliedDelta = 180;
+          snapped = true;
+        }
+
+        const rotatedItems = rotateFloorPlanItemsAroundPoint(
+          rotateOriginSnapshotRef.current,
+          selectedIds,
+          appliedDelta,
+          rotateBasePoint
+        );
+        onReplaceItemsLive(rotatedItems);
+        setRotateLivePreview({
+          deltaDeg: appliedDelta,
+          cursorPt: worldPt,
+          snapped,
+          refAngleDeg: rotateRefAngleDegRef.current,
+        });
+        onRotateLiveDeltaChange?.(appliedDelta);
         return;
       }
 
@@ -1188,9 +1378,11 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       ? 'cursor-grabbing'
       : isSpaceHeld
         ? 'cursor-grab'
-        : activeTool === 'select'
-          ? 'cursor-default'
-          : 'cursor-crosshair';
+        : isRotateMode
+          ? 'cursor-crosshair'
+          : activeTool === 'select'
+            ? 'cursor-default'
+            : 'cursor-crosshair';
 
     return (
       <div
@@ -1262,7 +1454,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                 lot={lot}
                 isSelected={selectedIdSet.has(lot.id)}
                 isMultiSelected={isMultiSelected && selectedIdSet.has(lot.id)}
-                isSelectMode={activeTool === 'select'}
+                isSelectMode={isSelectInteractive}
                 snapToGrid={snapToGrid}
                 scale={scale}
                 onSelect={(additive) => handleShapeSelect(lot.id, additive)}
@@ -1290,6 +1482,9 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                   setActiveSnap(res);
                   return res.point;
                 }}
+                onSnapMoveDelta={(dx, dy, alt) =>
+                  handleSnapMoveDelta(lot.id, dx, dy, alt, 0.5)
+                }
                 onClearSnap={() => setActiveSnap(null)}
               />
             ))}
@@ -1301,7 +1496,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                 item={item}
                 isSelected={selectedIdSet.has(item.id)}
                 isMultiSelected={isMultiSelected && selectedIdSet.has(item.id)}
-                isSelectMode={activeTool === 'select'}
+                isSelectMode={isSelectInteractive}
                 snapToGrid={snapToGrid}
                 onSelect={(additive) => handleShapeSelect(item.id, additive)}
                 onDragStartSnapshot={handleDragStartSnapshot}
@@ -1312,6 +1507,10 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                 }
                 onGroupDragMove={(dx, dy) => handleGroupDragMove(item.id, dx, dy, false)}
                 onCommitSnapshot={handleCommitSnapshot}
+                onSnapMoveDelta={(dx, dy, alt) =>
+                  handleSnapMoveDelta(item.id, dx, dy, alt, 0.25)
+                }
+                onClearSnap={() => setActiveSnap(null)}
                 registerNode={registerNode}
               />
             ))}
@@ -1323,7 +1522,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                 wall={wall}
                 isSelected={selectedIdSet.has(wall.id)}
                 isMultiSelected={isMultiSelected && selectedIdSet.has(wall.id)}
-                isSelectMode={activeTool === 'select'}
+                isSelectMode={isSelectInteractive}
                 showDimensions={showDimensions}
                 snapToGrid={snapToGrid}
                 scale={scale}
@@ -1349,6 +1548,9 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                   setActiveSnap(res);
                   return res.point;
                 }}
+                onSnapMoveDelta={(dx, dy, alt) =>
+                  handleSnapMoveDelta(wall.id, dx, dy, alt, 0.5)
+                }
                 onClearSnap={() => setActiveSnap(null)}
               />
             ))}
@@ -1360,7 +1562,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                 door={door}
                 isSelected={selectedIdSet.has(door.id)}
                 isMultiSelected={isMultiSelected && selectedIdSet.has(door.id)}
-                isSelectMode={activeTool === 'select'}
+                isSelectMode={isSelectInteractive}
                 snapToGrid={snapToGrid}
                 canvasBg={CANVAS_BG}
                 walls={walls}
@@ -1373,6 +1575,10 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                 }
                 onGroupDragMove={(dx, dy) => handleGroupDragMove(door.id, dx, dy, false)}
                 onCommitSnapshot={handleCommitSnapshot}
+                onSnapMoveDelta={(dx, dy, alt) =>
+                  handleSnapMoveDelta(door.id, dx, dy, alt, 0.25)
+                }
+                onClearSnap={() => setActiveSnap(null)}
                 registerNode={registerNode}
               />
             ))}
@@ -1384,7 +1590,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                 win={win}
                 isSelected={selectedIdSet.has(win.id)}
                 isMultiSelected={isMultiSelected && selectedIdSet.has(win.id)}
-                isSelectMode={activeTool === 'select'}
+                isSelectMode={isSelectInteractive}
                 snapToGrid={snapToGrid}
                 canvasBg={CANVAS_BG}
                 walls={walls}
@@ -1397,6 +1603,10 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                 }
                 onGroupDragMove={(dx, dy) => handleGroupDragMove(win.id, dx, dy, false)}
                 onCommitSnapshot={handleCommitSnapshot}
+                onSnapMoveDelta={(dx, dy, alt) =>
+                  handleSnapMoveDelta(win.id, dx, dy, alt, 0.25)
+                }
+                onClearSnap={() => setActiveSnap(null)}
                 registerNode={registerNode}
               />
             ))}
@@ -1408,7 +1618,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                 label={label}
                 isSelected={selectedIdSet.has(label.id)}
                 isMultiSelected={isMultiSelected && selectedIdSet.has(label.id)}
-                isSelectMode={activeTool === 'select'}
+                isSelectMode={isSelectInteractive}
                 snapToGrid={snapToGrid}
                 onSelect={(additive) => handleShapeSelect(label.id, additive)}
                 onDragStartSnapshot={handleDragStartSnapshot}
@@ -1419,6 +1629,10 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                 }
                 onGroupDragMove={(dx, dy) => handleGroupDragMove(label.id, dx, dy, false)}
                 onCommitSnapshot={handleCommitSnapshot}
+                onSnapMoveDelta={(dx, dy, alt) =>
+                  handleSnapMoveDelta(label.id, dx, dy, alt, 0.25)
+                }
+                onClearSnap={() => setActiveSnap(null)}
                 onRequestEdit={onRequestLabelEdit}
                 registerNode={registerNode}
               />
@@ -1989,6 +2203,135 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                       />
                     </Group>
                   )}
+                </Group>
+              );
+            })()}
+
+            {/* Interactive Base-Point Rotate Mode Overlay (Pivot Reticle, Rays, Swept Arc & Badge) */}
+            {isRotateMode && !rotateBasePoint && rotateCursorWorld && (() => {
+              const px = metersToPx(rotateCursorWorld.x);
+              const py = metersToPx(rotateCursorWorld.y);
+              const inv = 1 / scale;
+              return (
+                <Group x={px} y={py} scaleX={inv} scaleY={inv} listening={false}>
+                  <Circle
+                    radius={11}
+                    fill="rgba(15, 118, 110, 0.12)"
+                    stroke="#0F766E"
+                    strokeWidth={1.6}
+                    dash={[3, 2]}
+                  />
+                  <Line points={[-15, 0, 15, 0]} stroke="#0F766E" strokeWidth={1.3} />
+                  <Line points={[0, -15, 0, 15]} stroke="#0F766E" strokeWidth={1.3} />
+                  <Circle radius={3} fill="#FFFFFF" stroke="#0F766E" strokeWidth={1.8} />
+                </Group>
+              );
+            })()}
+
+            {isRotateMode && rotateBasePoint && (() => {
+              const bx = metersToPx(rotateBasePoint.x);
+              const by = metersToPx(rotateBasePoint.y);
+              const inv = 1 / scale;
+              const delta = rotateLivePreview?.deltaDeg ?? 0;
+              const refDeg = rotateLivePreview?.refAngleDeg ?? 0;
+              const refRad = (refDeg * Math.PI) / 180;
+              const activeRad = ((refDeg + delta) * Math.PI) / 180;
+              const cursorDistPx = rotateLivePreview
+                ? Math.hypot(
+                    metersToPx(rotateLivePreview.cursorPt.x) - bx,
+                    metersToPx(rotateLivePreview.cursorPt.y) - by
+                  )
+                : 0;
+              const rayLen = Math.max(72 * inv, cursorDistPx);
+              const arcRadius = Math.max(30 * inv, Math.min(70 * inv, rayLen * 0.45));
+              const refEndX = bx + Math.cos(refRad) * rayLen;
+              const refEndY = by + Math.sin(refRad) * rayLen;
+              const actEndX = bx + Math.cos(activeRad) * rayLen;
+              const actEndY = by + Math.sin(activeRad) * rayLen;
+
+              const absDelta = Math.abs(delta);
+              const arcRotation = delta >= 0 ? refDeg : refDeg + delta;
+              const isSnapped = Boolean(rotateLivePreview?.snapped && rotationSnapStep > 0);
+              const sign = delta > 0 ? '+' : '';
+              const badgeText = isSnapped
+                ? `${sign}${delta}° · SNAP`
+                : `${sign}${delta}°`;
+              const badgeW = Math.max(54, badgeText.length * 6.8 + 14);
+              const badgeDist = Math.max(56 * inv, rayLen * 0.65);
+              const badgeX = bx + Math.cos(activeRad) * badgeDist;
+              const badgeY = by + Math.sin(activeRad) * badgeDist - 18 * inv;
+
+              return (
+                <Group listening={false}>
+                  {/* Swept angle wedge */}
+                  {absDelta >= 0.5 && (
+                    <Arc
+                      x={bx}
+                      y={by}
+                      innerRadius={0}
+                      outerRadius={arcRadius}
+                      angle={absDelta}
+                      rotation={arcRotation}
+                      fill={isSnapped ? 'rgba(5, 150, 105, 0.14)' : 'rgba(37, 99, 235, 0.12)'}
+                      stroke={isSnapped ? '#059669' : '#2563EB'}
+                      strokeWidth={1.4 * inv}
+                    />
+                  )}
+
+                  {/* Reference 0° ray */}
+                  <Line
+                    points={[bx, by, refEndX, refEndY]}
+                    stroke="#64748B"
+                    strokeWidth={1.2 * inv}
+                    dash={[5 * inv, 4 * inv]}
+                    opacity={0.75}
+                  />
+
+                  {/* Active rotated ray */}
+                  <Line
+                    points={[bx, by, actEndX, actEndY]}
+                    stroke={isSnapped ? '#059669' : '#1D4ED8'}
+                    strokeWidth={1.8 * inv}
+                  />
+
+                  {/* Locked Base Point Pivot Target Reticle */}
+                  <Group x={bx} y={by} scaleX={inv} scaleY={inv}>
+                    <Circle
+                      radius={12}
+                      fill="rgba(15, 118, 110, 0.14)"
+                      stroke="#0F766E"
+                      strokeWidth={1.8}
+                    />
+                    <Line points={[-16, 0, 16, 0]} stroke="#0F766E" strokeWidth={1.4} />
+                    <Line points={[0, -16, 0, 16]} stroke="#0F766E" strokeWidth={1.4} />
+                    <Circle radius={3.5} fill="#FFFFFF" stroke="#0F766E" strokeWidth={2} />
+                  </Group>
+
+                  {/* Live Floating Angle Badge */}
+                  <Group x={badgeX} y={badgeY} scaleX={inv} scaleY={inv}>
+                    <Rect
+                      x={-badgeW / 2}
+                      y={-12}
+                      width={badgeW}
+                      height={24}
+                      fill={isSnapped ? '#059669' : '#0F172A'}
+                      cornerRadius={6}
+                      shadowColor="rgba(15, 23, 42, 0.24)"
+                      shadowBlur={8}
+                      shadowOffsetY={2}
+                    />
+                    <Text
+                      x={-badgeW / 2}
+                      y={-5.5}
+                      width={badgeW}
+                      align="center"
+                      text={badgeText}
+                      fontSize={10.5}
+                      fontFamily="JetBrains Mono, monospace"
+                      fontStyle="700"
+                      fill="#FFFFFF"
+                    />
+                  </Group>
                 </Group>
               );
             })()}

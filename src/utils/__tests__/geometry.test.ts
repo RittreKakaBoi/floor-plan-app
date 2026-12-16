@@ -14,8 +14,10 @@ import {
   getWallAngleDeg,
   getWallLength,
   resolveDraftEndpoint,
+  resolveSmartMoveSnap,
   resolveSmartSnap,
   rotateFloorPlanItemsAroundCenter,
+  rotateFloorPlanItemsAroundPoint,
   rotatePolygon,
   snapAngleToStep,
   snapPointToGrid,
@@ -367,5 +369,121 @@ describe('geometry utilities', () => {
     const rotated = rotateFloorPlanItemsAroundCenter([table], ['t1'], 37.5);
     expect(getItemPrimaryAngleDeg(rotated[0])).toBe(37.5);
     expect(snapAngleToStep(getItemPrimaryAngleDeg(rotated[0])!, 15)).toBe(45);
+  });
+
+  it('rotates single objects and multi-selected groups rigidly around a chosen base point', () => {
+    const items: FloorPlanItem[] = [
+      { id: 'w1', type: 'wall', x1: 2, y1: 2, x2: 6, y2: 2, thickness: 0.15 },
+      {
+        id: 'c1',
+        type: 'furniture',
+        kind: 'counter',
+        x: 4,
+        y: 2,
+        width: 1.8,
+        height: 0.65,
+        rotation: 0,
+        label: 'Counter',
+      },
+    ];
+
+    // Rotate both wall and counter +90° around base point (2, 2) (wall's start endpoint)
+    const rotated = rotateFloorPlanItemsAroundPoint(items, ['w1', 'c1'], 90, { x: 2, y: 2 });
+    const w = rotated[0] as WallItem;
+    const c = rotated[1];
+
+    // Wall start stays anchored at (2, 2), wall end swings from (6, 2) -> (2, 6)
+    expect(w.x1).toBeCloseTo(2, 3);
+    expect(w.y1).toBeCloseTo(2, 3);
+    expect(w.x2).toBeCloseTo(2, 3);
+    expect(w.y2).toBeCloseTo(6, 3);
+
+    // Counter center orbits from (4, 2) -> (2, 4) and its own orientation becomes 90°
+    expect(c.type === 'furniture' && c.x).toBeCloseTo(2, 3);
+    expect(c.type === 'furniture' && c.y).toBeCloseTo(4, 3);
+    expect(c.type === 'furniture' && c.rotation).toBe(90);
+  });
+
+  it('snaps moving furniture flush to walls, edge-to-edge to adjacent furniture, and snaps walls/groups to endpoints', () => {
+    const items: FloorPlanItem[] = [
+      { id: 'w-top', type: 'wall', x1: 0, y1: 0, x2: 6, y2: 0, thickness: 0.2 },
+      { id: 'w-left', type: 'wall', x1: 0, y1: 0, x2: 0, y2: 4, thickness: 0.2 },
+      { id: 'w-move', type: 'wall', x1: 2, y1: 3, x2: 4, y2: 3, thickness: 0.15 },
+      {
+        id: 'counter',
+        type: 'furniture',
+        kind: 'counter',
+        x: 2,
+        y: 1.5,
+        width: 1.8,
+        height: 0.65,
+        rotation: 0,
+        label: 'Counter',
+      },
+      {
+        id: 'sink',
+        type: 'furniture',
+        kind: 'sink',
+        x: 4.5,
+        y: 1.5,
+        width: 0.9,
+        height: 0.65,
+        rotation: 0,
+        label: 'Sink',
+      },
+    ];
+
+    // 1. Move counter upward toward horizontal wall at y=0 (thickness=0.2 => inner face at y=0.10).
+    // Counter height=0.65 => halfH=0.325 => flush center y = 0.425 (rawDy = -1.03 => y=0.47, within tol)
+    const flushRes = resolveSmartMoveSnap(items, ['counter'], { dx: 0.04, dy: -1.03 }, {
+      gridSnap: true,
+      objectSnap: true,
+      gridStep: 0.25,
+    });
+    expect(1.5 + flushRes.dy).toBeCloseTo(0.425, 3);
+    expect(flushRes.snap?.label).toBe('Flush Wall');
+
+    // 2. Move sink leftward next to stationary counter (counter right edge = 2 + 0.9 = 2.9;
+    // sink width = 0.9 => halfW = 0.45 => edge-to-edge center x = 3.35).
+    // Drag rawDx = -1.10 (center x = 3.40, 0.05m from 3.35) and rawDy = 0.03 (aligns Y back to 1.50).
+    const edgeRes = resolveSmartMoveSnap(items, ['sink'], { dx: -1.1, dy: 0.03 }, {
+      gridSnap: true,
+      objectSnap: true,
+      gridStep: 0.25,
+    });
+    expect(4.5 + edgeRes.dx).toBeCloseTo(3.35, 3);
+    expect(1.5 + edgeRes.dy).toBeCloseTo(1.5, 3);
+    expect(edgeRes.snap).not.toBeNull();
+
+    // 3. Move wall body near stationary wall endpoint (0, 4) -> snaps start endpoint (2, 3) to (0, 4)
+    const wallRes = resolveSmartMoveSnap(items, ['w-move'], { dx: -1.94, dy: 1.05 }, {
+      gridSnap: true,
+      objectSnap: true,
+      gridStep: 0.5,
+    });
+    expect(wallRes.dx).toBeCloseTo(-2, 3);
+    expect(wallRes.dy).toBeCloseTo(1, 3);
+    expect(wallRes.snap?.kind).toBe('endpoint');
+
+    // 4. Move multi-selected group (w-move + counter) toward stationary endpoint (0, 4)
+    const groupRes = resolveSmartMoveSnap(items, ['w-move', 'counter'], { dx: -1.96, dy: 0.97 }, {
+      gridSnap: true,
+      objectSnap: true,
+      gridStep: 0.5,
+    });
+    expect(groupRes.dx).toBeCloseTo(-2, 3);
+    expect(groupRes.dy).toBeCloseTo(1, 3);
+    expect(groupRes.snap?.kind).toBe('endpoint');
+
+    // 5. Alt key (disableAll) bypasses all snapping cleanly
+    const rawRes = resolveSmartMoveSnap(items, ['counter'], { dx: 0.137, dy: -1.031 }, {
+      gridSnap: true,
+      objectSnap: true,
+      disableAll: true,
+      gridStep: 0.25,
+    });
+    expect(rawRes.dx).toBeCloseTo(0.137, 3);
+    expect(rawRes.dy).toBeCloseTo(-1.031, 3);
+    expect(rawRes.snap).toBeNull();
   });
 });

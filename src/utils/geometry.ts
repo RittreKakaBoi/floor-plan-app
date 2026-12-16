@@ -1338,6 +1338,44 @@ function rotatePointAround(pt: Point2D, center: Point2D, rad: number): Point2D {
 }
 
 /**
+ * Rotates one or more selected floor plan items rigidly around an arbitrary pivot `basePoint` (meters).
+ */
+export function rotateFloorPlanItemsAroundPoint(
+  allItems: FloorPlanItem[],
+  selectedIds: string[],
+  deltaDeg: number,
+  basePoint: Point2D
+): FloorPlanItem[] {
+  const idSet = new Set(selectedIds);
+  if (idSet.size === 0 || !Number.isFinite(deltaDeg) || Math.abs(deltaDeg) < 1e-6) {
+    return allItems;
+  }
+  const rad = (deltaDeg * Math.PI) / 180;
+
+  return allItems.map((item) => {
+    if (!idSet.has(item.id)) return item;
+    if (item.type === 'wall') {
+      const p1 = rotatePointAround({ x: item.x1, y: item.y1 }, basePoint, rad);
+      const p2 = rotatePointAround({ x: item.x2, y: item.y2 }, basePoint, rad);
+      return { ...item, x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y };
+    }
+    if (item.type === 'lot-boundary') {
+      return {
+        ...item,
+        points: item.points.map((pt) => rotatePointAround(pt, basePoint, rad)),
+      };
+    }
+    const nextPos = rotatePointAround({ x: item.x, y: item.y }, basePoint, rad);
+    return {
+      ...item,
+      x: nextPos.x,
+      y: nextPos.y,
+      rotation: normalizeAngle(item.rotation + deltaDeg),
+    };
+  });
+}
+
+/**
  * Rotates a group of selected floor plan items rigidly around their shared bounding-box center.
  */
 export function rotateFloorPlanItemsAroundCenter(
@@ -1376,27 +1414,518 @@ export function rotateFloorPlanItemsAroundCenter(
     x: (bounds.minX + bounds.maxX) / 2,
     y: (bounds.minY + bounds.maxY) / 2,
   };
-  const rad = (deltaDeg * Math.PI) / 180;
+  return rotateFloorPlanItemsAroundPoint(allItems, selectedIds, deltaDeg, center);
+}
 
-  return allItems.map((item) => {
-    if (!idSet.has(item.id)) return item;
-    if (item.type === 'wall') {
-      const p1 = rotatePointAround({ x: item.x1, y: item.y1 }, center, rad);
-      const p2 = rotatePointAround({ x: item.x2, y: item.y2 }, center, rad);
-      return { ...item, x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y };
+/* -------------------------------------------------------------------------- */
+/* Smart Move Snap Engine (Single Object & Multi-Selection Drag Snapping)     */
+/* -------------------------------------------------------------------------- */
+
+export interface MoveSnapOptions {
+  gridSnap: boolean;
+  objectSnap: boolean;
+  disableAll?: boolean;
+  scale?: number;
+  /** Grid increment in meters for unsnapped axes (default 0.5 m; 0.25 m for furniture/labels) */
+  gridStep?: number;
+}
+
+export interface MoveSnapResult {
+  dx: number;
+  dy: number;
+  snap: SnapResult | null;
+}
+
+function getItemReferenceAnchor(item: FloorPlanItem): Point2D {
+  if (item.type === 'wall') return { x: item.x1, y: item.y1 };
+  if (item.type === 'lot-boundary') return item.points[0] ?? { x: 0, y: 0 };
+  return { x: item.x, y: item.y };
+}
+
+function getItemAabb(item: FloorPlanItem, dx: number, dy: number): RectMeters | null {
+  if (item.type === 'furniture') {
+    return getRotatedBoxAabb(item.x + dx, item.y + dy, item.width, item.height, item.rotation);
+  }
+  if (item.type === 'door' || item.type === 'window') {
+    return getRotatedBoxAabb(
+      item.x + dx,
+      item.y + dy,
+      item.width,
+      Math.max(item.thickness, 0.16),
+      item.rotation
+    );
+  }
+  if (item.type === 'room-label') {
+    return {
+      minX: item.x + dx - 0.6,
+      maxX: item.x + dx + 0.6,
+      minY: item.y + dy - 0.25,
+      maxY: item.y + dy + 0.25,
+    };
+  }
+  return null;
+}
+
+/**
+ * Resolves smart snapping deltas (dx, dy) when dragging one or more selected floor plan items:
+ * 1. Wall/lot vertex snapping onto stationary wall/lot endpoints, midpoints, and wall faces.
+ * 2. Furniture/box edge snapping flush against stationary wall faces (accounting for wall thickness)
+ *    and edge-to-edge / center-aligned against stationary furniture.
+ * 3. Orthogonal alignment tracking against stationary endpoints/centers.
+ * 4. Clean grid-step fallback on any axis not locked by an object snap.
+ */
+export function resolveSmartMoveSnap(
+  baseItems: FloorPlanItem[],
+  movingIds: string[],
+  rawDelta: { dx: number; dy: number },
+  options: MoveSnapOptions
+): MoveSnapResult {
+  const {
+    gridSnap,
+    objectSnap,
+    disableAll = false,
+    scale = 1,
+    gridStep = GRID_CELL_METERS,
+  } = options;
+
+  const movingSet = new Set(movingIds);
+  const movingItems = baseItems.filter((i) => movingSet.has(i.id));
+  if (movingItems.length === 0) {
+    return {
+      dx: roundToPrecision(rawDelta.dx, 3),
+      dy: roundToPrecision(rawDelta.dy, 3),
+      snap: null,
+    };
+  }
+
+  if (disableAll) {
+    return {
+      dx: roundToPrecision(rawDelta.dx, 3),
+      dy: roundToPrecision(rawDelta.dy, 3),
+      snap: null,
+    };
+  }
+
+  const staticItems = baseItems.filter((i) => !movingSet.has(i.id));
+  const staticWalls = staticItems.filter((i): i is WallItem => i.type === 'wall');
+  const staticLots = staticItems.filter((i): i is LotBoundaryItem => i.type === 'lot-boundary');
+  const staticFurniture = staticItems.filter((i) => i.type === 'furniture');
+
+  const aperture = Math.max(0.14, Math.min(0.4, 20 / (PIXELS_PER_METER * Math.max(0.25, scale))));
+
+  if (objectSnap && staticItems.length > 0) {
+    const staticSegs = collectSnapSegments(staticWalls, staticLots);
+    const staticEndpoints: Point2D[] = [];
+    for (const seg of staticSegs) {
+      staticEndpoints.push({ x: seg.x1, y: seg.y1 }, { x: seg.x2, y: seg.y2 });
     }
-    if (item.type === 'lot-boundary') {
+
+    // 1. STRUCTURAL VERTEX SNAP (moving wall endpoints & lot corners -> stationary endpoints / midpoints / walls)
+    const movingVertices: Point2D[] = [];
+    for (const item of movingItems) {
+      if (item.type === 'wall') {
+        movingVertices.push(
+          { x: item.x1 + rawDelta.dx, y: item.y1 + rawDelta.dy },
+          { x: item.x2 + rawDelta.dx, y: item.y2 + rawDelta.dy }
+        );
+      } else if (item.type === 'lot-boundary') {
+        for (const pt of item.points) {
+          movingVertices.push({ x: pt.x + rawDelta.dx, y: pt.y + rawDelta.dy });
+        }
+      }
+    }
+
+    if (movingVertices.length > 0 && staticSegs.length > 0) {
+      // 1a. Endpoint-to-Endpoint snap
+      let bestEnd: { dx: number; dy: number; target: Point2D; dist: number } | null = null;
+      for (const mv of movingVertices) {
+        for (const ep of staticEndpoints) {
+          const d = Math.hypot(ep.x - mv.x, ep.y - mv.y);
+          if (d <= aperture && (!bestEnd || d < bestEnd.dist)) {
+            bestEnd = {
+              dx: roundToPrecision(rawDelta.dx + (ep.x - mv.x), 3),
+              dy: roundToPrecision(rawDelta.dy + (ep.y - mv.y), 3),
+              target: ep,
+              dist: d,
+            };
+          }
+        }
+      }
+      if (bestEnd) {
+        return {
+          dx: bestEnd.dx,
+          dy: bestEnd.dy,
+          snap: {
+            point: bestEnd.target,
+            kind: 'endpoint',
+            label: 'Endpoint',
+            guides: [],
+          },
+        };
+      }
+
+      // 1b. Endpoint-to-Midpoint snap
+      let bestMid: { dx: number; dy: number; target: Point2D; dist: number } | null = null;
+      for (const mv of movingVertices) {
+        for (const seg of staticSegs) {
+          const mid = {
+            x: roundToPrecision((seg.x1 + seg.x2) / 2, 3),
+            y: roundToPrecision((seg.y1 + seg.y2) / 2, 3),
+          };
+          const d = Math.hypot(mid.x - mv.x, mid.y - mv.y);
+          if (d <= aperture * 0.85 && (!bestMid || d < bestMid.dist)) {
+            bestMid = {
+              dx: roundToPrecision(rawDelta.dx + (mid.x - mv.x), 3),
+              dy: roundToPrecision(rawDelta.dy + (mid.y - mv.y), 3),
+              target: mid,
+              dist: d,
+            };
+          }
+        }
+      }
+      if (bestMid) {
+        return {
+          dx: bestMid.dx,
+          dy: bestMid.dy,
+          snap: {
+            point: bestMid.target,
+            kind: 'midpoint',
+            label: 'Midpoint',
+            guides: [],
+          },
+        };
+      }
+
+      // 1c. Endpoint-to-Wall / Lot Edge snap
+      let bestNear: {
+        dx: number;
+        dy: number;
+        target: Point2D;
+        dist: number;
+        source: 'wall' | 'lot';
+      } | null = null;
+      for (const mv of movingVertices) {
+        for (const seg of staticSegs) {
+          const proj = projectPointOntoSegment(mv, seg);
+          if (proj.dist <= aperture * 0.9 && (!bestNear || proj.dist < bestNear.dist)) {
+            bestNear = {
+              dx: roundToPrecision(rawDelta.dx + (proj.point.x - mv.x), 3),
+              dy: roundToPrecision(rawDelta.dy + (proj.point.y - mv.y), 3),
+              target: proj.point,
+              dist: proj.dist,
+              source: seg.source,
+            };
+          }
+        }
+      }
+      if (bestNear) {
+        return {
+          dx: bestNear.dx,
+          dy: bestNear.dy,
+          snap: {
+            point: bestNear.target,
+            kind: bestNear.source === 'wall' ? 'nearest-wall' : 'nearest-lot',
+            label: bestNear.source === 'wall' ? 'On Wall' : 'On Lot',
+            guides: [],
+          },
+        };
+      }
+    }
+
+    // 2. INDEPENDENT X & Y EDGE-FLUSH / ALIGNMENT SNAPPING (walls, furniture, labels, groups)
+    interface AxisSnapCandidate {
+      shift: number;
+      dist: number;
+      guide: SnapGuideLine;
+      anchorPt: Point2D;
+      kind: 'wall-flush' | 'edge' | 'align';
+    }
+    const bestAxis: { x: AxisSnapCandidate | null; y: AxisSnapCandidate | null } = {
+      x: null,
+      y: null,
+    };
+
+    const considerX = (
+      shiftX: number,
+      guide: SnapGuideLine,
+      anchorPt: Point2D,
+      kind: 'wall-flush' | 'edge' | 'align',
+      priorityBias = 0
+    ) => {
+      const dist = Math.abs(shiftX);
+      if (dist > aperture) return;
+      const score = dist + priorityBias;
+      const cur = bestAxis.x;
+      const bestScore = cur
+        ? cur.dist + (cur.kind === 'wall-flush' ? 0 : cur.kind === 'edge' ? 0.02 : 0.05)
+        : Infinity;
+      if (score < bestScore) {
+        bestAxis.x = { shift: shiftX, dist, guide, anchorPt, kind };
+      }
+    };
+
+    const considerY = (
+      shiftY: number,
+      guide: SnapGuideLine,
+      anchorPt: Point2D,
+      kind: 'wall-flush' | 'edge' | 'align',
+      priorityBias = 0
+    ) => {
+      const dist = Math.abs(shiftY);
+      if (dist > aperture) return;
+      const score = dist + priorityBias;
+      const cur = bestAxis.y;
+      const bestScore = cur
+        ? cur.dist + (cur.kind === 'wall-flush' ? 0 : cur.kind === 'edge' ? 0.02 : 0.05)
+        : Infinity;
+      if (score < bestScore) {
+        bestAxis.y = { shift: shiftY, dist, guide, anchorPt, kind };
+      }
+    };
+
+    // Collect moving boxes (furniture, labels, doors/windows)
+    const movingBoxes: RectMeters[] = [];
+    for (const item of movingItems) {
+      const box = getItemAabb(item, rawDelta.dx, rawDelta.dy);
+      if (box) movingBoxes.push(box);
+    }
+
+    const staticFurnBoxes: RectMeters[] = staticFurniture.map((f) =>
+      getRotatedBoxAabb(f.x, f.y, f.width, f.height, f.rotation)
+    );
+
+    // 2a. Snap moving furniture/box edges FLUSH against axis-aligned stationary walls
+    for (const mBox of movingBoxes) {
+      const mCx = (mBox.minX + mBox.maxX) / 2;
+      const mCy = (mBox.minY + mBox.maxY) / 2;
+
+      for (const w of staticWalls) {
+        const halfT = w.thickness / 2;
+        const isHoriz = Math.abs(w.y2 - w.y1) < 0.02;
+        const isVert = Math.abs(w.x2 - w.x1) < 0.02;
+
+        if (isHoriz) {
+          const wMinX = Math.min(w.x1, w.x2);
+          const wMaxX = Math.max(w.x1, w.x2);
+          const wY = (w.y1 + w.y2) / 2;
+          // Only flush-snap if horizontally near the wall span
+          if (mBox.maxX >= wMinX - 0.35 && mBox.minX <= wMaxX + 0.35) {
+            const bottomFace = wY + halfT;
+            const topFace = wY - halfT;
+            // Moving top edge flush against bottom face of wall
+            considerY(
+              bottomFace - mBox.minY,
+              { x1: Math.min(wMinX, mBox.minX), y1: bottomFace, x2: Math.max(wMaxX, mBox.maxX), y2: bottomFace },
+              { x: mCx, y: bottomFace },
+              'wall-flush',
+              0
+            );
+            // Moving bottom edge flush against top face of wall
+            considerY(
+              topFace - mBox.maxY,
+              { x1: Math.min(wMinX, mBox.minX), y1: topFace, x2: Math.max(wMaxX, mBox.maxX), y2: topFace },
+              { x: mCx, y: topFace },
+              'wall-flush',
+              0
+            );
+          }
+          // Also allow left/right edge alignment with wall endpoints
+          considerX(
+            wMinX - mBox.minX,
+            { x1: wMinX, y1: Math.min(wY, mBox.minY), x2: wMinX, y2: Math.max(wY, mBox.maxY) },
+            { x: wMinX, y: mCy },
+            'align',
+            0.05
+          );
+          considerX(
+            wMaxX - mBox.maxX,
+            { x1: wMaxX, y1: Math.min(wY, mBox.minY), x2: wMaxX, y2: Math.max(wY, mBox.maxY) },
+            { x: wMaxX, y: mCy },
+            'align',
+            0.05
+          );
+        } else if (isVert) {
+          const wMinY = Math.min(w.y1, w.y2);
+          const wMaxY = Math.max(w.y1, w.y2);
+          const wX = (w.x1 + w.x2) / 2;
+          if (mBox.maxY >= wMinY - 0.35 && mBox.minY <= wMaxY + 0.35) {
+            const rightFace = wX + halfT;
+            const leftFace = wX - halfT;
+            // Moving left edge flush against right face of wall
+            considerX(
+              rightFace - mBox.minX,
+              { x1: rightFace, y1: Math.min(wMinY, mBox.minY), x2: rightFace, y2: Math.max(wMaxY, mBox.maxY) },
+              { x: rightFace, y: mCy },
+              'wall-flush',
+              0
+            );
+            // Moving right edge flush against left face of wall
+            considerX(
+              leftFace - mBox.maxX,
+              { x1: leftFace, y1: Math.min(wMinY, mBox.minY), x2: leftFace, y2: Math.max(wMaxY, mBox.maxY) },
+              { x: leftFace, y: mCy },
+              'wall-flush',
+              0
+            );
+          }
+          considerY(
+            wMinY - mBox.minY,
+            { x1: Math.min(wX, mBox.minX), y1: wMinY, x2: Math.max(wX, mBox.maxX), y2: wMinY },
+            { x: mCx, y: wMinY },
+            'align',
+            0.05
+          );
+          considerY(
+            wMaxY - mBox.maxY,
+            { x1: Math.min(wX, mBox.minX), y1: wMaxY, x2: Math.max(wX, mBox.maxX), y2: wMaxY },
+            { x: mCx, y: wMaxY },
+            'align',
+            0.05
+          );
+        }
+      }
+
+      // 2b. Edge-to-edge & flush alignment against stationary furniture blocks
+      for (const sBox of staticFurnBoxes) {
+        const sCx = (sBox.minX + sBox.maxX) / 2;
+        const sCy = (sBox.minY + sBox.maxY) / 2;
+        const yMinSpan = Math.min(mBox.minY, sBox.minY);
+        const yMaxSpan = Math.max(mBox.maxY, sBox.maxY);
+        const xMinSpan = Math.min(mBox.minX, sBox.minX);
+        const xMaxSpan = Math.max(mBox.maxX, sBox.maxX);
+
+        // X touching (left-to-right / right-to-left) & edge alignment (left-to-left / right-to-right / center)
+        const xPairs: Array<{ shift: number; xLine: number; kind: 'edge' | 'align' }> = [
+          { shift: sBox.maxX - mBox.minX, xLine: sBox.maxX, kind: 'edge' },
+          { shift: sBox.minX - mBox.maxX, xLine: sBox.minX, kind: 'edge' },
+          { shift: sBox.minX - mBox.minX, xLine: sBox.minX, kind: 'align' },
+          { shift: sBox.maxX - mBox.maxX, xLine: sBox.maxX, kind: 'align' },
+          { shift: sCx - mCx, xLine: sCx, kind: 'align' },
+        ];
+        for (const p of xPairs) {
+          considerX(
+            p.shift,
+            { x1: p.xLine, y1: yMinSpan, x2: p.xLine, y2: yMaxSpan },
+            { x: p.xLine, y: mCy },
+            p.kind,
+            p.kind === 'edge' ? 0.02 : 0.05
+          );
+        }
+
+        // Y touching (top-to-bottom / bottom-to-top) & edge alignment (top-to-top / bottom-to-bottom / center)
+        const yPairs: Array<{ shift: number; yLine: number; kind: 'edge' | 'align' }> = [
+          { shift: sBox.maxY - mBox.minY, yLine: sBox.maxY, kind: 'edge' },
+          { shift: sBox.minY - mBox.maxY, yLine: sBox.minY, kind: 'edge' },
+          { shift: sBox.minY - mBox.minY, yLine: sBox.minY, kind: 'align' },
+          { shift: sBox.maxY - mBox.maxY, yLine: sBox.maxY, kind: 'align' },
+          { shift: sCy - mCy, yLine: sCy, kind: 'align' },
+        ];
+        for (const p of yPairs) {
+          considerY(
+            p.shift,
+            { x1: xMinSpan, y1: p.yLine, x2: xMaxSpan, y2: p.yLine },
+            { x: mCx, y: p.yLine },
+            p.kind,
+            p.kind === 'edge' ? 0.02 : 0.05
+          );
+        }
+      }
+    }
+
+    // 2c. Orthogonal alignment tracking for moving walls/lots against stationary wall endpoints
+    for (const mv of movingVertices) {
+      for (const ep of staticEndpoints) {
+        if (Math.abs(mv.y - ep.y) > 0.15) {
+          considerX(
+            ep.x - mv.x,
+            { x1: ep.x, y1: ep.y, x2: ep.x, y2: mv.y },
+            { x: ep.x, y: mv.y },
+            'align',
+            0.05
+          );
+        }
+        if (Math.abs(mv.x - ep.x) > 0.15) {
+          considerY(
+            ep.y - mv.y,
+            { x1: ep.x, y1: ep.y, x2: mv.x, y2: ep.y },
+            { x: mv.x, y: ep.y },
+            'align',
+            0.05
+          );
+        }
+      }
+    }
+
+    const snapX = bestAxis.x;
+    const snapY = bestAxis.y;
+    if (snapX || snapY) {
+      const refAnchor = getItemReferenceAnchor(movingItems[0]);
+      const finalDx = snapX
+        ? roundToPrecision(rawDelta.dx + snapX.shift, 3)
+        : gridSnap
+          ? roundToPrecision(snapValue(refAnchor.x + rawDelta.dx, gridStep) - refAnchor.x, 3)
+          : roundToPrecision(rawDelta.dx, 3);
+      const finalDy = snapY
+        ? roundToPrecision(rawDelta.dy + snapY.shift, 3)
+        : gridSnap
+          ? roundToPrecision(snapValue(refAnchor.y + rawDelta.dy, gridStep) - refAnchor.y, 3)
+          : roundToPrecision(rawDelta.dy, 3);
+
+      const guides: SnapGuideLine[] = [];
+      if (snapX) guides.push(snapX.guide);
+      if (snapY) guides.push(snapY.guide);
+
+      const snapPt: Point2D =
+        snapX && snapY
+          ? { x: snapX.anchorPt.x, y: snapY.anchorPt.y }
+          : snapX
+            ? snapX.anchorPt
+            : snapY!.anchorPt;
+
+      const hasWallFlush =
+        snapX?.kind === 'wall-flush' || snapY?.kind === 'wall-flush';
+      const hasEdge = snapX?.kind === 'edge' || snapY?.kind === 'edge';
+      const label = hasWallFlush
+        ? 'Flush Wall'
+        : hasEdge
+          ? 'Snap Edge'
+          : snapX && snapY
+            ? 'Align X/Y'
+            : snapX
+              ? 'Align X'
+              : 'Align Y';
+
       return {
-        ...item,
-        points: item.points.map((pt) => rotatePointAround(pt, center, rad)),
+        dx: finalDx,
+        dy: finalDy,
+        snap: {
+          point: snapPt,
+          kind: hasWallFlush ? 'nearest-wall' : 'alignment',
+          label,
+          guides,
+        },
       };
     }
-    const nextPos = rotatePointAround({ x: item.x, y: item.y }, center, rad);
+  }
+
+  // 3. GRID FALLBACK
+  if (gridSnap) {
+    const refAnchor = getItemReferenceAnchor(movingItems[0]);
+    const snapped = snapPointToGrid(
+      { x: refAnchor.x + rawDelta.dx, y: refAnchor.y + rawDelta.dy },
+      true,
+      gridStep
+    );
     return {
-      ...item,
-      x: nextPos.x,
-      y: nextPos.y,
-      rotation: normalizeAngle(item.rotation + deltaDeg),
+      dx: roundToPrecision(snapped.x - refAnchor.x, 3),
+      dy: roundToPrecision(snapped.y - refAnchor.y, 3),
+      snap: null,
     };
-  });
+  }
+
+  return {
+    dx: roundToPrecision(rawDelta.dx, 3),
+    dy: roundToPrecision(rawDelta.dy, 3),
+    snap: null,
+  };
 }

@@ -23,6 +23,8 @@ interface DoorShapeProps {
   onDragStartSnapshot: () => void;
   onUpdateLive: (updater: (item: DoorItem) => DoorItem) => void;
   onGroupDragMove?: (dxMeters: number, dyMeters: number) => void;
+  onSnapMoveDelta?: (rawDx: number, rawDy: number, altKey: boolean) => { dx: number; dy: number };
+  onClearSnap?: () => void;
   onCommitSnapshot: () => void;
   registerNode?: (id: string, node: Konva.Group | null) => void;
 }
@@ -40,6 +42,8 @@ export const DoorShape: React.FC<DoorShapeProps> = React.memo(
     onDragStartSnapshot,
     onUpdateLive,
     onGroupDragMove,
+    onSnapMoveDelta,
+    onClearSnap,
     onCommitSnapshot,
     registerNode,
   }) => {
@@ -88,10 +92,19 @@ export const DoorShape: React.FC<DoorShapeProps> = React.memo(
         y: pxToMeters(e.target.y()),
       };
       if (isMultiSelected && onGroupDragMove && dragStartOriginRef.current) {
-        const snapped = snapPointToGrid(rawPt, snapToGrid && !e.evt.altKey, 0.25);
-        e.target.position({ x: metersToPx(snapped.x), y: metersToPx(snapped.y) });
-        const dx = roundToPrecision(snapped.x - dragStartOriginRef.current.x, 3);
-        const dy = roundToPrecision(snapped.y - dragStartOriginRef.current.y, 3);
+        const origin = dragStartOriginRef.current;
+        let dx: number;
+        let dy: number;
+        if (onSnapMoveDelta) {
+          const snappedDelta = onSnapMoveDelta(rawPt.x - origin.x, rawPt.y - origin.y, e.evt.altKey);
+          dx = snappedDelta.dx;
+          dy = snappedDelta.dy;
+        } else {
+          const snapped = snapPointToGrid(rawPt, snapToGrid && !e.evt.altKey, 0.25);
+          dx = roundToPrecision(snapped.x - origin.x, 3);
+          dy = roundToPrecision(snapped.y - origin.y, 3);
+        }
+        e.target.position({ x: metersToPx(origin.x + dx), y: metersToPx(origin.y + dy) });
         onGroupDragMove(dx, dy);
         return;
       }
@@ -161,6 +174,7 @@ export const DoorShape: React.FC<DoorShapeProps> = React.memo(
         onDragMove={handleDragMove}
         onDragEnd={() => {
           dragStartOriginRef.current = null;
+          onClearSnap?.();
           onCommitSnapshot();
         }}
         onTransformStart={() => onDragStartSnapshot()}

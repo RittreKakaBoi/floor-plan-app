@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useReducer } from 'react';
 import { SAMPLE_FLOOR_PLAN, SAMPLE_PLAN_NAME } from '../data/samplePlan';
-import type { FloorPlanItem, ToolType } from '../types/floorplan';
+import type { FloorPlanItem, Point2D, ToolType } from '../types/floorplan';
 import {
   createId,
   rotateFloorPlanItemsAroundCenter,
+  rotateFloorPlanItemsAroundPoint,
   translateFloorPlanItem,
 } from '../utils/geometry';
 import { parseAndValidateFloorPlan, serializeFloorPlan } from '../utils/serialization';
@@ -45,7 +46,7 @@ export type FloorPlanAction =
   | { type: 'DUPLICATE_ITEM'; id: string }
   | { type: 'DUPLICATE_ITEMS'; ids: string[] }
   | { type: 'ROTATE_ITEM'; id: string; deltaDeg: number }
-  | { type: 'ROTATE_ITEMS'; ids: string[]; deltaDeg: number }
+  | { type: 'ROTATE_ITEMS'; ids: string[]; deltaDeg: number; pivot?: Point2D }
   | { type: 'UNDO' }
   | { type: 'REDO' }
   | { type: 'LOAD_PLAN'; name: string; items: FloorPlanItem[] }
@@ -259,11 +260,14 @@ export function floorPlanReducer(
 
     case 'ROTATE_ITEMS': {
       if (action.ids.length === 0) return state;
-      const nextItems = rotateFloorPlanItemsAroundCenter(
-        state.present,
-        action.ids,
-        action.deltaDeg
-      );
+      const nextItems = action.pivot
+        ? rotateFloorPlanItemsAroundPoint(
+            state.present,
+            action.ids,
+            action.deltaDeg,
+            action.pivot
+          )
+        : rotateFloorPlanItemsAroundCenter(state.present, action.ids, action.deltaDeg);
       if (nextItems === state.present) return state;
       return pushHistory(state, nextItems);
     }
@@ -440,7 +444,8 @@ export function useFloorPlanStore() {
     []
   );
   const rotateItems = useCallback(
-    (ids: string[], deltaDeg: number) => dispatch({ type: 'ROTATE_ITEMS', ids, deltaDeg }),
+    (ids: string[], deltaDeg: number, pivot?: Point2D) =>
+      dispatch({ type: 'ROTATE_ITEMS', ids, deltaDeg, pivot }),
     []
   );
   const undo = useCallback(() => dispatch({ type: 'UNDO' }), []);

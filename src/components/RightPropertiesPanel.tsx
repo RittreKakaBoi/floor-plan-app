@@ -36,7 +36,6 @@ import {
   getWallLength,
   normalizeAngle,
   roundToPrecision,
-  snapAngleToStep,
   updatePolygonEdgeLength,
   updateWallByLengthAndAngle,
 } from '../utils/geometry';
@@ -596,20 +595,9 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
     <section className="space-y-2.5 pt-3 border-t border-slate-100">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Rotation</h3>
-        <div className="flex items-center gap-1.5">
-          <button
-            id="btn-prop-snap-15"
-            type="button"
-            title="Quick-snap current angle to nearest 15°"
-            onClick={() => onSetAngle(snapAngleToStep(currentDeg, 15))}
-            className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-1.5 py-0.5 rounded cursor-pointer transition-colors"
-          >
-            Snap 15°
-          </button>
-          <span className="text-[11px] font-mono tabular-nums font-semibold text-slate-700">
-            {roundToPrecision(normalizeAngle(currentDeg), 1)}°
-          </span>
-        </div>
+        <span className="text-[11px] font-mono tabular-nums font-semibold text-slate-700">
+          {roundToPrecision(normalizeAngle(currentDeg), 1)}°
+        </span>
       </div>
 
       <input
@@ -621,34 +609,6 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
         value={Math.round(normalizeAngle(currentDeg))}
         onChange={(e) => onSetAngle(parseFloat(e.target.value))}
         className="w-full accent-blue-700 cursor-pointer"
-      />
-
-      <div className="grid grid-cols-3 gap-1">
-        {[0, 45, 90, 135, 180, 270].map((deg) => (
-          <button
-            key={deg}
-            type="button"
-            onClick={() => onSetAngle(deg)}
-            className={`py-1 rounded text-[11px] font-mono font-medium border transition-colors cursor-pointer ${
-              Math.round(normalizeAngle(currentDeg)) === deg
-                ? 'bg-blue-700 text-white border-blue-700'
-                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-            }`}
-          >
-            {deg}°
-          </button>
-        ))}
-      </div>
-
-      <NumberField
-        id="prop-rotation-input"
-        label="Exact Angle"
-        value={normalizeAngle(currentDeg)}
-        unit="°"
-        min={0}
-        max={360}
-        step={5}
-        onChange={(val) => onSetAngle(normalizeAngle(val))}
       />
 
       {selectedItem && (
