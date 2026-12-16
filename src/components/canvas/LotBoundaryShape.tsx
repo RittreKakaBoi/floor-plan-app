@@ -2,6 +2,7 @@ import type Konva from 'konva';
 import React from 'react';
 import { Circle, Group, Line, Rect, Text } from 'react-konva';
 import type { LotBoundaryItem, Point2D } from '../../types/floorplan';
+import { formatQuadrantBearing } from '../../utils/bearings';
 import {
   computePolygonArea,
   computePolygonCentroid,
@@ -72,8 +73,11 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
 
     const strokeColor = isSelected ? '#1D4ED8' : '#0F766E';
     const fillColor = isSelected ? 'rgba(37, 99, 235, 0.055)' : 'rgba(15, 118, 110, 0.04)';
-    const handleRadius = 6.5 / Math.sqrt(scale);
-    const invScale = 1 / Math.max(0.7, Math.min(scale, 1.35));
+    const safeScale = Math.max(0.04, scale);
+    const invScale = 1 / Math.max(0.04, Math.min(scale, 1.35));
+    const handleRadius = 6.5 / safeScale;
+    const pinRadius = 4.2 / safeScale;
+    const strokeScale = Math.min(safeScale, 1.3);
 
     const handleBodyDragStart = () => {
       if (!isSelected) onSelect(false);
@@ -162,6 +166,7 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
 
     const tagText = `${(lot.label || 'LOT BOUNDARY').toUpperCase()} · ${formatArea(areaSqM)}`;
     const tagWidth = Math.max(120, tagText.length * 6.5 + 18);
+    const showAnyEdgeBadge = lot.showEdgeLengths || Boolean(lot.showBearings);
 
     return (
       <Group name="lot-boundary-group">
@@ -196,7 +201,7 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
               points={flatPxPoints}
               closed
               stroke="#2563EB"
-              strokeWidth={7 / scale}
+              strokeWidth={7 / safeScale}
               opacity={0.2}
               listening={false}
             />
@@ -208,17 +213,17 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
             closed
             fillEnabled={false}
             stroke={strokeColor}
-            strokeWidth={2.2 / Math.min(scale, 1.3)}
-            dash={[14, 5, 3, 5]}
+            strokeWidth={2.2 / strokeScale}
+            dash={[14 / strokeScale, 5 / strokeScale, 3 / strokeScale, 5 / strokeScale]}
             lineJoin="miter"
-            hitStrokeWidth={18 / Math.min(scale, 1.2)}
+            hitStrokeWidth={18 / Math.min(safeScale, 1.2)}
           />
 
           {/* Lot Title & Area Tag positioned cleanly above top-left bound */}
           {lot.showArea && (
             <Group
               x={metersToPx(minX)}
-              y={metersToPx(minY) - 26 * invScale}
+              y={metersToPx(minY) - 28 * invScale}
               scaleX={invScale}
               scaleY={invScale}
             >
@@ -245,8 +250,8 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
           )}
         </Group>
 
-        {/* Edge length dimension badges pushed outward from polygon centroid */}
-        {lot.showEdgeLengths &&
+        {/* Edge length & surveyor bearing badges pushed outward from polygon centroid */}
+        {showAnyEdgeBadge &&
           lot.points.map((pt, idx) => {
             const next = lot.points[(idx + 1) % lot.points.length];
             const len = Math.hypot(next.x - pt.x, next.y - pt.y);
@@ -275,11 +280,20 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
               ny = -ny;
             }
 
-            const offsetPx = 15 * invScale;
+            const showBoth = lot.showEdgeLengths && Boolean(lot.showBearings);
+            const bearingText = lot.showBearings ? formatQuadrantBearing(pt, next) : '';
+            const lengthText = lot.showEdgeLengths ? formatMeters(len) : '';
+
+            const offsetPx = (showBoth ? 21 : 15) * invScale;
             const labelX = midX + nx * offsetPx;
             const labelY = midY + ny * offsetPx;
-            const labelText = formatMeters(len);
-            const badgeW = Math.max(46, labelText.length * 6.5 + 10);
+
+            const primaryText = showBoth ? bearingText : bearingText || lengthText;
+            const maxChars = showBoth
+              ? Math.max(bearingText.length, lengthText.length)
+              : primaryText.length;
+            const badgeW = Math.max(showBoth ? 74 : 46, maxChars * 6.3 + 12);
+            const badgeH = showBoth ? 26 : 17;
 
             return (
               <Group
@@ -293,25 +307,52 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
               >
                 <Rect
                   x={-badgeW / 2}
-                  y={-8.5}
+                  y={-badgeH / 2}
                   width={badgeW}
-                  height={17}
+                  height={badgeH}
                   fill="rgba(255, 255, 255, 0.94)"
                   stroke={isSelected ? '#93C5FD' : '#99F6E4'}
                   strokeWidth={1}
                   cornerRadius={4}
                 />
-                <Text
-                  x={-badgeW / 2}
-                  y={-5}
-                  width={badgeW}
-                  align="center"
-                  text={labelText}
-                  fontSize={10}
-                  fontFamily="JetBrains Mono, monospace"
-                  fontStyle="600"
-                  fill={isSelected ? '#1D4ED8' : '#0F766E'}
-                />
+                {showBoth ? (
+                  <>
+                    <Text
+                      x={-badgeW / 2}
+                      y={-10}
+                      width={badgeW}
+                      align="center"
+                      text={bearingText}
+                      fontSize={9.5}
+                      fontFamily="JetBrains Mono, monospace"
+                      fontStyle="700"
+                      fill={isSelected ? '#1D4ED8' : '#0F766E'}
+                    />
+                    <Text
+                      x={-badgeW / 2}
+                      y={1.5}
+                      width={badgeW}
+                      align="center"
+                      text={lengthText}
+                      fontSize={9}
+                      fontFamily="JetBrains Mono, monospace"
+                      fontStyle="600"
+                      fill="#475569"
+                    />
+                  </>
+                ) : (
+                  <Text
+                    x={-badgeW / 2}
+                    y={-5}
+                    width={badgeW}
+                    align="center"
+                    text={primaryText}
+                    fontSize={10}
+                    fontFamily="JetBrains Mono, monospace"
+                    fontStyle="600"
+                    fill={isSelected ? '#1D4ED8' : '#0F766E'}
+                  />
+                )}
               </Group>
             );
           })}
@@ -325,7 +366,7 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
             if (len < 1.0) return null;
             const mx = metersToPx((pt.x + next.x) / 2);
             const my = metersToPx((pt.y + next.y) / 2);
-            const r = 6 / Math.sqrt(scale);
+            const r = 6 / safeScale;
             return (
               <Group
                 key={`mid-${idx}`}
@@ -345,7 +386,7 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
                   radius={r}
                   fill="#EFF6FF"
                   stroke="#2563EB"
-                  strokeWidth={1.3 / Math.sqrt(scale)}
+                  strokeWidth={1.3 / safeScale}
                 />
                 <Text
                   x={-r}
@@ -368,11 +409,11 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
             <Circle
               x={metersToPx(pt.x)}
               y={metersToPx(pt.y)}
-              radius={isSelected ? handleRadius : 4.2 / Math.sqrt(scale)}
-              hitStrokeWidth={isSelectMode ? 12 / Math.sqrt(scale) : 0}
+              radius={isSelected ? handleRadius : pinRadius}
+              hitStrokeWidth={isSelectMode ? 12 / safeScale : 0}
               fill="#FFFFFF"
               stroke={isSelected ? '#1D4ED8' : '#0F766E'}
-              strokeWidth={(isSelected ? 2.2 : 1.7) / Math.sqrt(scale)}
+              strokeWidth={(isSelected ? 2.2 : 1.7) / safeScale}
               draggable={isSelectMode}
               listening={isSelectMode}
               onMouseEnter={(e) => {
@@ -401,17 +442,22 @@ export const LotBoundaryShape: React.FC<LotBoundaryShapeProps> = React.memo(
                 onCommitSnapshot();
               }}
             />
-            {isSelected && isSelectMode && (
-              <Text
-                x={metersToPx(pt.x) + handleRadius + 3 / scale}
-                y={metersToPx(pt.y) - handleRadius - 8 / scale}
-                text={`P${idx + 1}`}
-                fontSize={10 / Math.max(0.75, Math.min(scale, 1.35))}
-                fontFamily="JetBrains Mono, monospace"
-                fontStyle="700"
-                fill="#1D4ED8"
+            {(isSelected || Boolean(lot.showBearings)) && (
+              <Group
+                x={metersToPx(pt.x) + (isSelected ? handleRadius : pinRadius) + 3 * invScale}
+                y={metersToPx(pt.y) - (isSelected ? handleRadius : pinRadius) - 9 * invScale}
+                scaleX={invScale}
+                scaleY={invScale}
                 listening={false}
-              />
+              >
+                <Text
+                  text={`${idx + 1}`}
+                  fontSize={10}
+                  fontFamily="JetBrains Mono, monospace"
+                  fontStyle="700"
+                  fill={isSelected ? '#1D4ED8' : '#0F766E'}
+                />
+              </Group>
             )}
           </Group>
         ))}

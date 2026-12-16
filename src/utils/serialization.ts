@@ -33,7 +33,8 @@ function isValidItem(raw: unknown): raw is FloorPlanItem {
         ) &&
         typeof obj.label === 'string' &&
         typeof obj.showEdgeLengths === 'boolean' &&
-        typeof obj.showArea === 'boolean'
+        typeof obj.showArea === 'boolean' &&
+        (obj.showBearings === undefined || typeof obj.showBearings === 'boolean')
       );
     case 'door':
       return (
@@ -65,9 +66,50 @@ function isValidItem(raw: unknown): raw is FloorPlanItem {
         isFiniteNumber(obj.fontSize) &&
         isFiniteNumber(obj.rotation)
       );
-    case 'furniture':
+    case 'furniture': {
+      const validKinds = new Set([
+        'bed',
+        'table',
+        'sofa',
+        'counter',
+        'sink',
+        'stove',
+        'fridge',
+        'custom',
+      ]);
+      const validCustomShapes =
+        obj.customShapes === undefined ||
+        (Array.isArray(obj.customShapes) &&
+          obj.customShapes.every((s) => {
+            if (!s || typeof s !== 'object') return false;
+            const shape = s as Record<string, unknown>;
+            if (shape.kind === 'rect') {
+              return (
+                isFiniteNumber(shape.x) &&
+                isFiniteNumber(shape.y) &&
+                isFiniteNumber(shape.w) &&
+                isFiniteNumber(shape.h)
+              );
+            }
+            if (shape.kind === 'circle') {
+              return (
+                isFiniteNumber(shape.cx) &&
+                isFiniteNumber(shape.cy) &&
+                isFiniteNumber(shape.r)
+              );
+            }
+            if (shape.kind === 'line') {
+              return (
+                Array.isArray(shape.points) &&
+                shape.points.length >= 4 &&
+                shape.points.every(isFiniteNumber)
+              );
+            }
+            return false;
+          }));
       return (
-        (obj.kind === 'bed' || obj.kind === 'table' || obj.kind === 'sofa') &&
+        typeof obj.kind === 'string' &&
+        validKinds.has(obj.kind) &&
         isFiniteNumber(obj.x) &&
         isFiniteNumber(obj.y) &&
         isFiniteNumber(obj.width) &&
@@ -75,8 +117,11 @@ function isValidItem(raw: unknown): raw is FloorPlanItem {
         isFiniteNumber(obj.height) &&
         obj.height > 0 &&
         isFiniteNumber(obj.rotation) &&
-        typeof obj.label === 'string'
+        typeof obj.label === 'string' &&
+        validCustomShapes &&
+        (obj.generatedPrompt === undefined || typeof obj.generatedPrompt === 'string')
       );
+    }
     default:
       return false;
   }

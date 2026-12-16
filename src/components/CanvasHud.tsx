@@ -1,4 +1,4 @@
-import { Maximize2, Minus, Plus } from 'lucide-react';
+import { Maximize2, Minus, Navigation2, Plus } from 'lucide-react';
 import React from 'react';
 import type { Point2D, ToolType } from '../types/floorplan';
 import { PIXELS_PER_METER } from '../utils/geometry';
@@ -24,6 +24,11 @@ const TOOL_HINTS: Record<ToolType, string> = {
   'furniture-bed': 'Click to place a resizable Bed block',
   'furniture-table': 'Click to place a resizable Table block',
   'furniture-sofa': 'Click to place a resizable Sofa block',
+  'furniture-counter': 'Click to place a Kitchen Counter block',
+  'furniture-sink': 'Click to place a Kitchen Sink block',
+  'furniture-stove': 'Click to place a Cooking Range / Stove block',
+  'furniture-fridge': 'Click to place a Refrigerator block',
+  'furniture-custom': 'Click anywhere on canvas to place your generated CAD block',
 };
 
 export const CanvasHud: React.FC<CanvasHudProps> = ({
@@ -35,8 +40,8 @@ export const CanvasHud: React.FC<CanvasHudProps> = ({
   onResetZoom,
   onFitToView,
 }) => {
-  // Choose a clean dynamic metric bar length between ~55px and ~130px on screen
-  const candidateMeters = [0.5, 1, 2, 5, 10];
+  // Choose a clean dynamic metric bar length between ~50px and ~140px on screen
+  const candidateMeters = [0.5, 1, 2, 5, 10, 20, 50, 100];
   let barMeters = 1;
   for (const m of candidateMeters) {
     const px = m * PIXELS_PER_METER * scale;
@@ -52,6 +57,17 @@ export const CanvasHud: React.FC<CanvasHudProps> = ({
 
   return (
     <>
+      {/* Top-right: Subtle North-Up Compass Indicator for Surveyor Bearings */}
+      <div
+        title="Plan Orientation: North Up"
+        className="pointer-events-none absolute top-3.5 right-3.5 z-10 flex flex-col items-center bg-white/90 backdrop-blur-xs border border-slate-200/80 rounded-lg px-2 py-1.5 shadow-2xs"
+      >
+        <span className="text-[10px] font-bold font-mono text-slate-800 leading-none mb-0.5">
+          N
+        </span>
+        <Navigation2 className="w-3.5 h-3.5 text-teal-700 fill-teal-700/15" />
+      </div>
+
       {/* Bottom-left: Zoom Controls & Graphic Metric Scale Bar */}
       <div className="pointer-events-none absolute bottom-4 left-4 flex items-end gap-2.5 z-10">
         <div className="pointer-events-auto flex items-center bg-white/95 backdrop-blur-xs border border-slate-200/90 rounded-lg shadow-sm p-1 gap-0.5">

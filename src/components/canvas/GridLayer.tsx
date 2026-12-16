@@ -28,41 +28,57 @@ export const GridLayer: React.FC<GridLayerProps> = React.memo(
       const worldMaxX = (viewportWidth - stageX) / scale;
       const worldMaxY = (viewportHeight - stageY) / scale;
 
-      const padding = PIXELS_PER_METER * 2;
-      const minX = Math.floor((worldMinX - padding) / GRID_CELL_PX) * GRID_CELL_PX;
-      const maxX = Math.ceil((worldMaxX + padding) / GRID_CELL_PX) * GRID_CELL_PX;
-      const minY = Math.floor((worldMinY - padding) / GRID_CELL_PX) * GRID_CELL_PX;
-      const maxY = Math.ceil((worldMaxY + padding) / GRID_CELL_PX) * GRID_CELL_PX;
+      // Adapt grid spacing dynamically when zoomed far out for large multi-hectare lots
+      let stepPx = GRID_CELL_PX; // 0.5 m
+      let majorEvery = 2; // 1.0 m
+      let superEvery = 10; // 5.0 m
+
+      if (scale < 0.08) {
+        stepPx = PIXELS_PER_METER * 10; // 10 m
+        majorEvery = 2; // 20 m
+        superEvery = 5; // 50 m
+      } else if (scale < 0.2) {
+        stepPx = PIXELS_PER_METER * 5; // 5 m
+        majorEvery = 2; // 10 m
+        superEvery = 5; // 25 m
+      } else if (scale < 0.42) {
+        stepPx = PIXELS_PER_METER * 1; // 1 m
+        majorEvery = 5; // 5 m
+        superEvery = 10; // 10 m
+      }
+
+      const padding = stepPx * 2;
+      const minX = Math.floor((worldMinX - padding) / stepPx) * stepPx;
+      const maxX = Math.ceil((worldMaxX + padding) / stepPx) * stepPx;
+      const minY = Math.floor((worldMinY - padding) / stepPx) * stepPx;
+      const maxY = Math.ceil((worldMaxY + padding) / stepPx) * stepPx;
 
       const minorLines: number[][] = [];
       const majorLines: number[][] = [];
       const superLines: number[][] = [];
 
-      // Skip minor 0.5m lines if zoomed very far out to keep rendering ultra-crisp
-      const showMinor = scale >= 0.4;
-
-      const startIdxX = Math.round(minX / GRID_CELL_PX);
-      const endIdxX = Math.round(maxX / GRID_CELL_PX);
+      const startIdxX = Math.round(minX / stepPx);
+      const endIdxX = Math.round(maxX / stepPx);
       for (let i = startIdxX; i <= endIdxX; i++) {
-        const x = i * GRID_CELL_PX;
-        if (i % 10 === 0) {
+        const x = i * stepPx;
+        if (i % superEvery === 0) {
           superLines.push([x, minY, x, maxY]);
-        } else if (i % 2 === 0) {
+        } else if (i % majorEvery === 0) {
           majorLines.push([x, minY, x, maxY]);
-        } else if (showMinor) {
+        } else {
           minorLines.push([x, minY, x, maxY]);
         }
       }
 
-      const startIdxY = Math.round(minY / GRID_CELL_PX);
-      const endIdxY = Math.round(maxY / GRID_CELL_PX);
+      const startIdxY = Math.round(minY / stepPx);
+      const endIdxY = Math.round(maxY / stepPx);
       for (let j = startIdxY; j <= endIdxY; j++) {
-        const y = j * GRID_CELL_PX;
-        if (j % 10 === 0) {
+        const y = j * stepPx;
+        if (j % superEvery === 0) {
           superLines.push([minX, y, maxX, y]);
-        } else if (j % 2 === 0) {
+        } else if (j % majorEvery === 0) {
           majorLines.push([minX, y, maxX, y]);
-        } else if (showMinor) {
+        } else {
           minorLines.push([minX, y, maxX, y]);
         }
       }

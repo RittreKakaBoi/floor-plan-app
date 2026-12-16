@@ -15,6 +15,7 @@ import {
   type FloorPlanItem,
   type FurnitureItem,
   type FurnitureKind,
+  type GeneratedBlockSpec,
   type LotBoundaryItem,
   type Point2D,
   type RoomLabelItem,
@@ -29,6 +30,7 @@ import {
   findNearestWallEndpoint,
   formatArea,
   formatMeters,
+  getHostWallEndDimensions,
   getItemsInMarquee,
   getWallAngleDeg,
   getWallLength,
@@ -46,7 +48,7 @@ import {
 import { downloadDataUrl, sanitizeFilename } from '../../utils/serialization';
 import { DoorShape } from './DoorShape';
 import { DraftDimensionBar } from './DraftDimensionBar';
-import { FurnitureShape } from './FurnitureShape';
+import { FurnitureShape, FurnitureVisuals } from './FurnitureShape';
 import { GridLayer } from './GridLayer';
 import { LotBoundaryShape } from './LotBoundaryShape';
 import { RoomLabelShape } from './RoomLabelShape';
@@ -55,7 +57,7 @@ import { WallShape } from './WallShape';
 import { WindowShape } from './WindowShape';
 
 export const CANVAS_BG = '#FAFAF8';
-const MIN_SCALE = 0.25;
+const MIN_SCALE = 0.04;
 const MAX_SCALE = 4.0;
 
 export interface FloorPlanCanvasHandle {
@@ -72,6 +74,7 @@ export interface FloorPlanCanvasHandle {
 interface FloorPlanCanvasProps {
   items: FloorPlanItem[];
   activeTool: ToolType;
+  pendingGeneratedBlock?: GeneratedBlockSpec | null;
   selectedIds: string[];
   snapToGrid: boolean;
   objectSnap: boolean;
@@ -109,6 +112,7 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
     {
       items,
       activeTool,
+      pendingGeneratedBlock = null,
       selectedIds,
       snapToGrid,
       objectSnap,
@@ -486,6 +490,8 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
               const by = metersToPx(bounds.minY);
               const bw = metersToPx(bounds.width);
               const bh = metersToPx(bounds.height);
+              const maxDim = Math.max(bw, bh);
+              const exportScale = maxDim > 1800 ? 1800 / maxDim : 1;
 
               exportBg.setAttrs({
                 x: bx,
@@ -496,12 +502,12 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
                 visible: true,
               });
 
-              stage.scale({ x: 1, y: 1 });
-              stage.position({ x: -bx, y: -by });
+              stage.scale({ x: exportScale, y: exportScale });
+              stage.position({ x: -bx * exportScale, y: -by * exportScale });
               exportX = 0;
               exportY = 0;
-              exportW = Math.ceil(bw);
-              exportH = Math.ceil(bh);
+              exportW = Math.ceil(bw * exportScale);
+              exportH = Math.ceil(bh * exportScale);
             }
 
             stage.batchDraw();
@@ -805,14 +811,28 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
         return;
       }
 
-      if (
-        activeTool === 'furniture-bed' ||
-        activeTool === 'furniture-table' ||
-        activeTool === 'furniture-sofa'
-      ) {
+      if (activeTool.startsWith('furniture-')) {
+        const pos = snapPointToGrid(worldPt, snapToGrid && !e.evt.altKey);
+        if (activeTool === 'furniture-custom' && pendingGeneratedBlock) {
+          const newFurn: FurnitureItem = {
+            id: createId('furn'),
+            type: 'furniture',
+            kind: pendingGeneratedBlock.kind,
+            x: pos.x,
+            y: pos.y,
+            width: pendingGeneratedBlock.width,
+            height: pendingGeneratedBlock.height,
+            rotation: 0,
+            label: pendingGeneratedBlock.label,
+            customShapes: pendingGeneratedBlock.customShapes,
+            generatedPrompt: pendingGeneratedBlock.prompt,
+          };
+          onAddItem(newFurn, true);
+          onSetTool('select');
+          return;
+        }
         const kind = activeTool.replace('furniture-', '') as FurnitureKind;
         const defaults = FURNITURE_DEFAULTS[kind];
-        const pos = snapPointToGrid(worldPt, snapToGrid && !e.evt.altKey);
         const newFurn: FurnitureItem = {
           id: createId('furn'),
           type: 'furniture',
@@ -1048,11 +1068,43 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
       const midX = (x1 + x2) / 2;
       const midY = (y1 + y2) / 2;
       const rad = (angle * Math.PI) / 180;
-      const offset = 24 / scale;
-      const labelX = midX - Math.sin(rad) * offset;
-      const labelY = midY + Math.cos(rad) * offset;
+      const offset = 26 / scale;
+      const nx = -Math.sin(rad);
+      const ny = Math.cos(rad);
+      const sign = ny > 0.01 ? -1 : 1;
+      const labelX = midX + nx * offset * sign;
+      const labelY = midY + ny * offset * sign;
       return { x1, y1, x2, y2, len, angle, labelX, labelY };
     }, [wallDraftStart, resolvedWallEnd, scale]);
+
+    // When a wall draft starts along an existing wall, keep showing its distances from the
+    // host wall's endpoints unless activeSnap is already displaying guides on that same wall.
+    const startWallRefDims = useMemo(() => {
+      if (activeTool !== 'wall' || !wallDraftStart) return [];
+      const hostDims = getHostWallEndDimensions(wallDraftStart, walls);
+      if (hostDims.length === 0) return [];
+
+      const activeRefs = activeSnap?.referenceDimensions ?? [];
+      if (activeRefs.length > 0) {
+        // Check if activeSnap is already measuring along the same host wall
+        const hostEndpoints = hostDims.flatMap((d) => [
+          { x: d.x1, y: d.y1 },
+          { x: d.x2, y: d.y2 },
+        ]);
+        const overlapsSameWall = activeRefs.some(
+          (r) =>
+            r.style === 'along-wall' &&
+            hostEndpoints.some(
+              (ep) =>
+                (Math.hypot(r.x1 - ep.x, r.y1 - ep.y) < 0.02 ||
+                  Math.hypot(r.x2 - ep.x, r.y2 - ep.y) < 0.02) &&
+                !(Math.hypot(ep.x - wallDraftStart.x, ep.y - wallDraftStart.y) < 0.02)
+            )
+        );
+        if (overlapsSameWall) return [];
+      }
+      return hostDims;
+    }, [activeSnap, activeTool, wallDraftStart, walls]);
 
     // Active line-drafting bar state (shown for Wall after start click, or Lot Boundary after P1)
     const activeLineDraft = useMemo(() => {
@@ -1712,42 +1764,33 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
               </Group>
             )}
 
-            {/* Live Ghost Preview for Furniture */}
-            {(activeTool === 'furniture-bed' ||
-              activeTool === 'furniture-table' ||
-              activeTool === 'furniture-sofa') &&
+            {/* Live Ghost Preview for Furniture, Kitchen & Generated CAD Blocks */}
+            {activeTool.startsWith('furniture-') &&
               ghost && (() => {
-                const kind = activeTool.replace('furniture-', '') as FurnitureKind;
+                const isCustom = activeTool === 'furniture-custom' && pendingGeneratedBlock;
+                const kind: FurnitureKind = isCustom
+                  ? pendingGeneratedBlock.kind
+                  : (activeTool.replace('furniture-', '') as FurnitureKind);
                 const def = FURNITURE_DEFAULTS[kind];
-                const gw = metersToPx(def.width);
-                const gh = metersToPx(def.height);
+                const widthM = isCustom ? pendingGeneratedBlock.width : def.width;
+                const heightM = isCustom ? pendingGeneratedBlock.height : def.height;
+                const label = isCustom ? pendingGeneratedBlock.label : def.label;
+                const customShapes = isCustom ? pendingGeneratedBlock.customShapes : undefined;
+
                 return (
                   <Group
                     x={metersToPx(ghost.x)}
                     y={metersToPx(ghost.y)}
-                    opacity={0.65}
+                    opacity={0.72}
                     listening={false}
                   >
-                    <Rect
-                      x={-gw / 2}
-                      y={-gh / 2}
-                      width={gw}
-                      height={gh}
-                      fill="#EFF6FF"
-                      stroke="#1D4ED8"
-                      strokeWidth={1.5}
-                      dash={[5, 4]}
-                      cornerRadius={4}
-                    />
-                    <Text
-                      x={-gw / 2}
-                      y={-7}
-                      width={gw}
-                      align="center"
-                      text={`${def.label} (${def.width}×${def.height}m)`}
-                      fontSize={10}
-                      fontFamily="JetBrains Mono, monospace"
-                      fill="#1D4ED8"
+                    <FurnitureVisuals
+                      kind={kind}
+                      widthMeters={widthM}
+                      heightMeters={heightM}
+                      label={label}
+                      customShapes={customShapes}
+                      isSelected
                     />
                   </Group>
                 );
@@ -1862,7 +1905,11 @@ export const FloorPlanCanvas = forwardRef<FloorPlanCanvasHandle, FloorPlanCanvas
             })()}
 
             {/* AutoCAD-style Smart OSNAP Glyphs & Alignment Tracking Guides */}
-            <SnapOverlay snap={activeSnap} scale={scale} />
+            <SnapOverlay
+              snap={activeSnap}
+              extraReferenceDimensions={startWallRefDims}
+              scale={scale}
+            />
           </Layer>
         </Stage>
       </div>

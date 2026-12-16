@@ -7,6 +7,7 @@ import {
   computePolygonPerimeter,
   constrainWallAngle,
   findNearestWallEndpoint,
+  getHostWallEndDimensions,
   getItemsInMarquee,
   getWallAngleDeg,
   getWallLength,
@@ -269,5 +270,70 @@ describe('geometry utilities', () => {
     const bedRot = rotated.find((i) => i.id === 'bed_1');
     expect(sofaRot?.type === 'furniture' && sofaRot.rotation).toBe(90);
     expect(bedRot?.type === 'furniture' && bedRot.rotation).toBe(90);
+  });
+
+  it('computes live measurement guides from previous wall ends when hovering, drawing along, or extending', () => {
+    const walls: WallItem[] = [
+      { id: 'w1', type: 'wall', x1: 0, y1: 0, x2: 6, y2: 0, thickness: 0.15 },
+      { id: 'w_diag', type: 'wall', x1: 0, y1: 10, x2: 4, y2: 13, thickness: 0.15 }, // 5m at 36.87 deg
+    ];
+
+    // 1. Hovering along w1 at x=1.5 -> shows 1.50 m (primary) from left end and 4.50 m (secondary) from right end
+    const hoverAlong = resolveSmartSnap(
+      { x: 1.5, y: 0.08 },
+      { walls, gridSnap: true, objectSnap: true }
+    );
+    expect(hoverAlong.kind).toBe('nearest-wall');
+    expect(hoverAlong.referenceDimensions).toHaveLength(2);
+    expect(hoverAlong.referenceDimensions?.[0]).toMatchObject({
+      lengthMeters: 1.5,
+      emphasis: 'primary',
+      style: 'along-wall',
+    });
+    expect(hoverAlong.referenceDimensions?.[1]).toMatchObject({
+      lengthMeters: 4.5,
+      emphasis: 'secondary',
+      style: 'along-wall',
+    });
+
+    // 2. Drawing along w1 starting at anchor (0,0) toward (4,0) -> skips duplicate (0,0)->(4,0), shows 2.00 m to far end (6,0)
+    const alongFromEnd = resolveSmartSnap(
+      { x: 4, y: 0.05 },
+      { walls, anchor: { x: 0, y: 0 }, gridSnap: true, objectSnap: true }
+    );
+    expect(alongFromEnd.kind).toBe('nearest-wall');
+    expect(alongFromEnd.referenceDimensions).toHaveLength(1);
+    expect(alongFromEnd.referenceDimensions?.[0]).toMatchObject({
+      lengthMeters: 2,
+      emphasis: 'primary',
+    });
+
+    // 3. Hovering past the end of w1 along y=0 at x=8.5 -> alignment guide measures 2.50 m from (6,0)
+    const pastEnd = resolveSmartSnap(
+      { x: 8.5, y: 0.06 },
+      { walls, gridSnap: true, objectSnap: true }
+    );
+    expect(pastEnd.kind).toBe('alignment');
+    expect(pastEnd.referenceDimensions).toHaveLength(1);
+    expect(pastEnd.referenceDimensions?.[0]).toMatchObject({
+      lengthMeters: 2.5,
+      style: 'extension',
+    });
+
+    // 4. Extending past diagonal wall w_diag (4,13) along its 3-4-5 axis by 2.5m -> (6, 14.5)
+    const diagExt = resolveSmartSnap(
+      { x: 6.02, y: 14.48 },
+      { walls, gridSnap: true, objectSnap: true }
+    );
+    expect(diagExt.kind).toBe('extension');
+    expect(diagExt.referenceDimensions).toHaveLength(1);
+    expect(diagExt.referenceDimensions?.[0].lengthMeters).toBeCloseTo(2.5, 1);
+
+    // 5. Host wall end dimensions for a wall draft starting mid-wall at (2, 0)
+    const startDims = getHostWallEndDimensions({ x: 2, y: 0 }, walls);
+    expect(startDims).toHaveLength(2);
+    expect(startDims[0].lengthMeters).toBe(2);
+    expect(startDims[1].lengthMeters).toBe(4);
+    expect(getHostWallEndDimensions({ x: 0, y: 0 }, walls)).toEqual([]);
   });
 });

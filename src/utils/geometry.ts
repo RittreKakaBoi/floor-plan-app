@@ -419,7 +419,10 @@ export function formatMeters(meters: number): string {
 }
 
 export function formatArea(sqMeters: number): string {
-  return `${sqMeters.toFixed(1)} m²`;
+  return `${sqMeters.toLocaleString('en-US', {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  })} m²`;
 }
 
 export function createId(prefix: string): string {
@@ -452,12 +455,29 @@ export interface SnapGuideLine {
   y2: number;
 }
 
+export interface SnapReferenceDimension {
+  /** Reference origin point (e.g. an endpoint of the previous wall) in meters */
+  x1: number;
+  y1: number;
+  /** Target point (e.g. snapped cursor point) in meters */
+  x2: number;
+  y2: number;
+  /** Distance in meters */
+  lengthMeters: number;
+  /** 'primary' highlights the closer / direct wall-end distance; 'secondary' shows the opposite end span */
+  emphasis: 'primary' | 'secondary';
+  /** 'along-wall' offsets cleanly off the wall face with witness ticks; 'extension' sits along a dashed tracking line */
+  style: 'along-wall' | 'extension';
+}
+
 export interface SnapResult {
   point: Point2D;
   kind: SnapKind;
   label?: string;
   guides: SnapGuideLine[];
   edgeAngleDeg?: number;
+  /** Live measurement guides from the ends of the previous/host wall */
+  referenceDimensions?: SnapReferenceDimension[];
 }
 
 export interface ExtensionAxis {
@@ -488,6 +508,84 @@ interface SnapSegment {
   x2: number;
   y2: number;
   source: 'wall' | 'lot';
+}
+
+function pointsClose(a: Point2D, b: Point2D, eps = 0.02): boolean {
+  return Math.hypot(a.x - b.x, a.y - b.y) <= eps;
+}
+
+function isSameSpan(a1: Point2D, a2: Point2D, b1: Point2D, b2: Point2D): boolean {
+  return (
+    (pointsClose(a1, b1) && pointsClose(a2, b2)) ||
+    (pointsClose(a1, b2) && pointsClose(a2, b1))
+  );
+}
+
+/**
+ * Builds offset measurement guides from both endpoints of `seg` to `pt` lying along `seg`.
+ * Skips any span shorter than 0.05 m or duplicating the active `anchor -> pt` wall draft.
+ */
+function buildSegmentEndDimensions(
+  pt: Point2D,
+  seg: Pick<SnapSegment, 'x1' | 'y1' | 'x2' | 'y2'>,
+  anchor?: Point2D | null
+): SnapReferenceDimension[] {
+  const endA: Point2D = { x: seg.x1, y: seg.y1 };
+  const endB: Point2D = { x: seg.x2, y: seg.y2 };
+  const dA = roundToPrecision(Math.hypot(pt.x - endA.x, pt.y - endA.y), 3);
+  const dB = roundToPrecision(Math.hypot(pt.x - endB.x, pt.y - endB.y), 3);
+
+  const dims: SnapReferenceDimension[] = [];
+  const skipA = Boolean(anchor && isSameSpan(endA, pt, anchor, pt));
+  const skipB = Boolean(anchor && isSameSpan(endB, pt, anchor, pt));
+
+  if (dA >= 0.05 && !skipA) {
+    dims.push({
+      x1: endA.x,
+      y1: endA.y,
+      x2: pt.x,
+      y2: pt.y,
+      lengthMeters: dA,
+      emphasis: dA <= dB || skipB ? 'primary' : 'secondary',
+      style: 'along-wall',
+    });
+  }
+  if (dB >= 0.05 && !skipB) {
+    dims.push({
+      x1: pt.x,
+      y1: pt.y,
+      x2: endB.x,
+      y2: endB.y,
+      lengthMeters: dB,
+      emphasis: dB < dA || skipA ? 'primary' : 'secondary',
+      style: 'along-wall',
+    });
+  }
+  return dims;
+}
+
+/**
+ * If `pt` lies strictly along an existing wall (between its two endpoints), returns
+ * measurement guides from both endpoints of that host wall to `pt`.
+ */
+export function getHostWallEndDimensions(
+  pt: Point2D,
+  walls: WallItem[],
+  excludeWallId?: string
+): SnapReferenceDimension[] {
+  let bestWall: WallItem | null = null;
+  let bestDist = 0.04;
+  for (const w of walls) {
+    if (w.id === excludeWallId) continue;
+    const seg: SnapSegment = { x1: w.x1, y1: w.y1, x2: w.x2, y2: w.y2, source: 'wall' };
+    const proj = projectPointOntoSegment(pt, seg);
+    if (proj.dist <= bestDist && proj.t > 0.01 && proj.t < 0.99) {
+      bestDist = proj.dist;
+      bestWall = w;
+    }
+  }
+  if (!bestWall) return [];
+  return buildSegmentEndDimensions(pt, bestWall);
 }
 
 function collectSnapSegments(
@@ -586,8 +684,9 @@ function raySegmentIntersection(
  * 3. Midpoint (exact wall or lot edge midpoints)
  * 4. Perpendicular (90° drop from active anchor onto a nearby wall/edge)
  * 5. Nearest On Wall / On Lot (immediate continuous snap anywhere along existing walls)
- * 6. Alignment Tracking (AutoCAD OTRACK horizontal/vertical guides from existing corners)
- * 7. Grid Snap (0.5 m cells)
+ * 6. Collinear Extension (dragged extensionAxis or collinear tracking off angled walls)
+ * 7. Alignment Tracking (AutoCAD OTRACK horizontal/vertical guides from existing corners)
+ * 8. Grid Snap (0.5 m cells)
  */
 export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): SnapResult {
   const {
@@ -648,7 +747,7 @@ export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): Sna
     }
 
     // 2. INTERSECTION SNAP (wall-to-wall crossings, Shift ray hits, OR collinear extension ray hits)
-    let bestInter: { pt: Point2D; guide?: SnapGuideLine } | null = null;
+    let bestInter: { pt: Point2D; guide?: SnapGuideLine; seg?: SnapSegment } | null = null;
     let bestInterDist = aperture;
     for (let i = 0; i < segments.length; i++) {
       for (let j = i + 1; j < segments.length; j++) {
@@ -657,7 +756,7 @@ export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): Sna
         const d = Math.hypot(hit.x - workingPt.x, hit.y - workingPt.y);
         if (d <= bestInterDist) {
           bestInterDist = d;
-          bestInter = { pt: hit };
+          bestInter = { pt: hit, seg: segments[i] };
         }
       }
     }
@@ -673,7 +772,7 @@ export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): Sna
           const d = Math.hypot(hit.x - workingPt.x, hit.y - workingPt.y);
           if (d <= bestInterDist) {
             bestInterDist = d;
-            bestInter = { pt: hit };
+            bestInter = { pt: hit, seg };
           }
         }
       }
@@ -688,6 +787,7 @@ export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): Sna
           bestInterDist = d;
           bestInter = {
             pt: hit,
+            seg,
             guide: {
               x1: extensionAxis.origin.x,
               y1: extensionAxis.origin.y,
@@ -704,11 +804,14 @@ export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): Sna
         kind: 'intersection',
         label: 'Intersection',
         guides: bestInter.guide ? [bestInter.guide] : [],
+        referenceDimensions: bestInter.seg
+          ? buildSegmentEndDimensions(bestInter.pt, bestInter.seg, anchor)
+          : undefined,
       };
     }
 
     // 3. MIDPOINT SNAP
-    let bestMid: { pt: Point2D; angleDeg: number } | null = null;
+    let bestMid: { pt: Point2D; angleDeg: number; seg: SnapSegment } | null = null;
     let bestMidDist = aperture * 0.9;
     for (const seg of segments) {
       const mx = roundToPrecision((seg.x1 + seg.x2) / 2, 3);
@@ -719,6 +822,7 @@ export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): Sna
         bestMid = {
           pt: { x: mx, y: my },
           angleDeg: normalizeAngle((Math.atan2(seg.y2 - seg.y1, seg.x2 - seg.x1) * 180) / Math.PI),
+          seg,
         };
       }
     }
@@ -729,12 +833,13 @@ export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): Sna
         label: 'Midpoint',
         guides: [],
         edgeAngleDeg: bestMid.angleDeg,
+        referenceDimensions: buildSegmentEndDimensions(bestMid.pt, bestMid.seg, anchor),
       };
     }
 
     // 4. PERPENDICULAR SNAP (90° foot from active anchor onto an existing wall/lot edge)
     if (anchor) {
-      let bestPerp: { pt: Point2D; angleDeg: number } | null = null;
+      let bestPerp: { pt: Point2D; angleDeg: number; seg: SnapSegment } | null = null;
       let bestPerpDist = aperture * 1.15;
       for (const seg of segments) {
         const proj = projectPointOntoSegment(anchor, seg);
@@ -744,7 +849,7 @@ export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): Sna
         const dToCursor = Math.hypot(proj.point.x - workingPt.x, proj.point.y - workingPt.y);
         if (dToCursor <= bestPerpDist) {
           bestPerpDist = dToCursor;
-          bestPerp = { pt: proj.point, angleDeg: proj.angleDeg };
+          bestPerp = { pt: proj.point, angleDeg: proj.angleDeg, seg };
         }
       }
       if (bestPerp) {
@@ -761,18 +866,19 @@ export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): Sna
             },
           ],
           edgeAngleDeg: bestPerp.angleDeg,
+          referenceDimensions: buildSegmentEndDimensions(bestPerp.pt, bestPerp.seg, anchor),
         };
       }
     }
 
     // 5. NEAREST ON WALL / ON LOT SNAP (immediate continuous snap anywhere along existing walls)
-    let bestNear: { pt: Point2D; source: 'wall' | 'lot'; angleDeg: number } | null = null;
+    let bestNear: { pt: Point2D; source: 'wall' | 'lot'; angleDeg: number; seg: SnapSegment } | null = null;
     let bestNearDist = aperture * 1.15;
     for (const seg of segments) {
       const proj = projectPointOntoSegment(workingPt, seg);
       if (proj.dist <= bestNearDist) {
         bestNearDist = proj.dist;
-        bestNear = { pt: proj.point, source: seg.source, angleDeg: proj.angleDeg };
+        bestNear = { pt: proj.point, source: seg.source, angleDeg: proj.angleDeg, seg };
       }
     }
     if (bestNear) {
@@ -782,6 +888,7 @@ export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): Sna
         label: bestNear.source === 'wall' ? 'On Wall' : 'On Lot',
         guides: [],
         edgeAngleDeg: bestNear.angleDeg,
+        referenceDimensions: buildSegmentEndDimensions(bestNear.pt, bestNear.seg, anchor),
       };
     }
 
@@ -817,29 +924,119 @@ export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): Sna
       }
     }
 
-    // 7. ORTHOGONAL ALIGNMENT TRACKING (AutoCAD OTRACK horizontal/vertical extension guides)
+    // 7. COLLINEAR EXTENSION OFF EXISTING ANGLED WALLS (for non-orthogonal previous walls)
     const trackThreshold = aperture * 0.72;
+    if (!shiftConstrain) {
+      let bestExt: {
+        pt: Point2D;
+        origin: Point2D;
+        distFromEnd: number;
+        perpDist: number;
+        angleDeg: number;
+      } | null = null;
+
+      for (const seg of segments) {
+        if (seg.source !== 'wall') continue;
+        const vx = seg.x2 - seg.x1;
+        const vy = seg.y2 - seg.y1;
+        const segLen = Math.hypot(vx, vy);
+        if (segLen < 1e-4) continue;
+        // Skip axis-aligned walls (handled by Alignment Tracking below)
+        if (Math.abs(vx) < 1e-3 || Math.abs(vy) < 1e-3) continue;
+
+        const ux = vx / segLen;
+        const uy = vy / segLen;
+        const dx = workingPt.x - seg.x1;
+        const dy = workingPt.y - seg.y1;
+        const along = dx * ux + dy * uy;
+        const perpDist = Math.abs(-dx * uy + dy * ux);
+        if (perpDist > trackThreshold) continue;
+
+        // Only outside the segment beyond either endpoint
+        if (along > segLen + 0.05 || along < -0.05) {
+          const fromEnd2 = along > segLen;
+          const origin: Point2D = fromEnd2 ? { x: seg.x2, y: seg.y2 } : { x: seg.x1, y: seg.y1 };
+          const rawDist = fromEnd2 ? along - segLen : -along;
+          if (rawDist > 50) continue;
+          const snappedDist = gridSnap
+            ? Math.max(0.25, snapValue(rawDist, 0.25))
+            : roundToPrecision(rawDist, 2);
+          const dirSign = fromEnd2 ? 1 : -1;
+          const pt: Point2D = {
+            x: roundToPrecision(origin.x + ux * dirSign * snappedDist, 3),
+            y: roundToPrecision(origin.y + uy * dirSign * snappedDist, 3),
+          };
+          if (!bestExt || perpDist < bestExt.perpDist) {
+            bestExt = {
+              pt,
+              origin,
+              distFromEnd: snappedDist,
+              perpDist,
+              angleDeg: normalizeAngle((Math.atan2(vy, vx) * 180) / Math.PI),
+            };
+          }
+        }
+      }
+
+      if (bestExt) {
+        const isSameAsDraft = Boolean(anchor && isSameSpan(bestExt.origin, bestExt.pt, anchor, bestExt.pt));
+        return {
+          point: bestExt.pt,
+          kind: 'extension',
+          label: 'Extend',
+          guides: [
+            {
+              x1: bestExt.origin.x,
+              y1: bestExt.origin.y,
+              x2: bestExt.pt.x,
+              y2: bestExt.pt.y,
+            },
+          ],
+          edgeAngleDeg: bestExt.angleDeg,
+          referenceDimensions: isSameAsDraft
+            ? undefined
+            : [
+                {
+                  x1: bestExt.origin.x,
+                  y1: bestExt.origin.y,
+                  x2: bestExt.pt.x,
+                  y2: bestExt.pt.y,
+                  lengthMeters: bestExt.distFromEnd,
+                  emphasis: 'primary',
+                  style: 'extension',
+                },
+              ],
+        };
+      }
+    }
+
+    // 8. ORTHOGONAL ALIGNMENT TRACKING (AutoCAD OTRACK horizontal/vertical extension guides)
     let alignXRef: Point2D | null = null;
     let bestDx = trackThreshold;
+    let bestAlignXSpan = Infinity;
     let alignYRef: Point2D | null = null;
     let bestDy = trackThreshold;
+    let bestAlignYSpan = Infinity;
 
     const trackingCandidates = anchor ? [...endpoints, anchor] : endpoints;
     for (const ref of trackingCandidates) {
-      // Skip if right on top of the active anchor
-      if (anchor && Math.hypot(ref.x - anchor.x, ref.y - anchor.y) < 1e-4) {
-        // Still allow orthogonal tracking from the active anchor!
-      }
       const dx = Math.abs(workingPt.x - ref.x);
       const dy = Math.abs(workingPt.y - ref.y);
-      // Only align X when separated along Y, and align Y when separated along X
-      if (dx <= bestDx && dy > 0.15) {
-        bestDx = dx;
-        alignXRef = ref;
+      // Only align X when separated along Y, preferring the nearest wall endpoint on ties
+      if (dx <= trackThreshold && dy > 0.15) {
+        if (dx < bestDx - 0.01 || (Math.abs(dx - bestDx) <= 0.01 && dy < bestAlignXSpan)) {
+          bestDx = dx;
+          bestAlignXSpan = dy;
+          alignXRef = ref;
+        }
       }
-      if (dy <= bestDy && dx > 0.15) {
-        bestDy = dy;
-        alignYRef = ref;
+      // Only align Y when separated along X, preferring the nearest wall endpoint on ties
+      if (dy <= trackThreshold && dx > 0.15) {
+        if (dy < bestDy - 0.01 || (Math.abs(dy - bestDy) <= 0.01 && dx < bestAlignYSpan)) {
+          bestDy = dy;
+          bestAlignYSpan = dx;
+          alignYRef = ref;
+        }
       }
     }
 
@@ -857,22 +1054,50 @@ export function resolveSmartSnap(rawPt: Point2D, options: SmartSnapOptions): Sna
 
       const pt = { x: snappedX, y: snappedY };
       const guides: SnapGuideLine[] = [];
+      const refDims: SnapReferenceDimension[] = [];
       if (alignXRef) {
         guides.push({ x1: alignXRef.x, y1: alignXRef.y, x2: pt.x, y2: pt.y });
+        const len = roundToPrecision(Math.hypot(pt.x - alignXRef.x, pt.y - alignXRef.y), 3);
+        const isSameAsDraft = Boolean(anchor && isSameSpan(alignXRef, pt, anchor, pt));
+        if (len >= 0.05 && !isSameAsDraft) {
+          refDims.push({
+            x1: alignXRef.x,
+            y1: alignXRef.y,
+            x2: pt.x,
+            y2: pt.y,
+            lengthMeters: len,
+            emphasis: 'primary',
+            style: 'extension',
+          });
+        }
       }
       if (alignYRef) {
         guides.push({ x1: alignYRef.x, y1: alignYRef.y, x2: pt.x, y2: pt.y });
+        const len = roundToPrecision(Math.hypot(pt.x - alignYRef.x, pt.y - alignYRef.y), 3);
+        const isSameAsDraft = Boolean(anchor && isSameSpan(alignYRef, pt, anchor, pt));
+        if (len >= 0.05 && !isSameAsDraft) {
+          refDims.push({
+            x1: alignYRef.x,
+            y1: alignYRef.y,
+            x2: pt.x,
+            y2: pt.y,
+            lengthMeters: len,
+            emphasis: alignXRef ? 'secondary' : 'primary',
+            style: 'extension',
+          });
+        }
       }
       return {
         point: pt,
         kind: 'alignment',
         label: alignXRef && alignYRef ? 'Align X/Y' : alignXRef ? 'Align X' : 'Align Y',
         guides,
+        referenceDimensions: refDims.length > 0 ? refDims : undefined,
       };
     }
   }
 
-  // 7. GRID FALLBACK (0.5 m grid cells)
+  // 9. GRID FALLBACK (0.5 m grid cells)
   if (gridSnap) {
     return {
       point: snapPointToGrid(workingPt, true),

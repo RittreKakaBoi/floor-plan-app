@@ -1,5 +1,6 @@
 import { CheckCircle2, AlertCircle } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { BearingPlotterModal } from './components/BearingPlotterModal';
 import {
   FloorPlanCanvas,
   type FloorPlanCanvasHandle,
@@ -9,13 +10,20 @@ import { LeftToolbar } from './components/LeftToolbar';
 import { RightPropertiesPanel } from './components/RightPropertiesPanel';
 import { TopBar } from './components/TopBar';
 import { useFloorPlanStore } from './hooks/useFloorPlanStore';
-import type { Point2D } from './types/floorplan';
+import type { GeneratedBlockSpec, LotBoundaryItem, Point2D } from './types/floorplan';
+import { generateBlockFromPrompt } from './utils/blockGenerator';
+import { computePolygonArea, createId, formatArea } from './utils/geometry';
 import { downloadJsonFile, parseAndValidateFloorPlan } from './utils/serialization';
 
 interface ToastState {
   id: number;
   kind: 'success' | 'error';
   message: string;
+}
+
+interface BearingModalState {
+  open: boolean;
+  editingLot: LotBoundaryItem | null;
 }
 
 export function App() {
@@ -56,6 +64,13 @@ export function App() {
   const [scale, setScale] = useState(1);
   const [cursorMeters, setCursorMeters] = useState<Point2D | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [pendingGeneratedBlock, setPendingGeneratedBlock] = useState<GeneratedBlockSpec | null>(
+    null
+  );
+  const [bearingModal, setBearingModal] = useState<BearingModalState>({
+    open: false,
+    editingLot: null,
+  });
 
   const showToast = useCallback((kind: 'success' | 'error', message: string) => {
     const id = Date.now();
@@ -73,9 +88,98 @@ export function App() {
     [setTool]
   );
 
+  const handleGenerateBlock = useCallback(
+    (prompt: string) => {
+      const spec = generateBlockFromPrompt(prompt);
+      setPendingGeneratedBlock(spec);
+      canvasRef.current?.cancelActiveDraft();
+      setTool('furniture-custom');
+      showToast(
+        'success',
+        `Generated "${spec.label}" (${spec.width.toFixed(2)} × ${spec.height.toFixed(2)} m) — click canvas to place`
+      );
+    },
+    [setTool, showToast]
+  );
+
+  const handleOpenBearingPlotter = useCallback((editingLot?: LotBoundaryItem | null) => {
+    canvasRef.current?.cancelActiveDraft();
+    setBearingModal({ open: true, editingLot: editingLot ?? null });
+  }, []);
+
+  const handlePlotBearingLot = useCallback(
+    (payload: {
+      editingId?: string;
+      label: string;
+      points: Point2D[];
+      showBearings: boolean;
+    }) => {
+      const area = computePolygonArea(payload.points);
+      if (payload.editingId) {
+        updateItemCommit(payload.editingId, (item) =>
+          item.type === 'lot-boundary'
+            ? {
+                ...item,
+                label: payload.label,
+                points: payload.points,
+                showBearings: payload.showBearings,
+                showEdgeLengths: true,
+                showArea: true,
+              }
+            : item
+        );
+        const updatedItems = items.map((item) =>
+          item.id === payload.editingId && item.type === 'lot-boundary'
+            ? {
+                ...item,
+                label: payload.label,
+                points: payload.points,
+                showBearings: payload.showBearings,
+                showEdgeLengths: true,
+                showArea: true,
+              }
+            : item
+        );
+        setBearingModal({ open: false, editingLot: null });
+        window.setTimeout(() => {
+          canvasRef.current?.fitToView(updatedItems);
+        }, 50);
+        showToast('success', `Updated "${payload.label}" (${formatArea(area)})`);
+        return;
+      }
+
+      const newLot: LotBoundaryItem = {
+        id: createId('lot'),
+        type: 'lot-boundary',
+        label: payload.label,
+        points: payload.points,
+        showEdgeLengths: true,
+        showArea: true,
+        showBearings: payload.showBearings,
+      };
+      addItem(newLot, true);
+      setTool('select');
+      setBearingModal({ open: false, editingLot: null });
+      const nextItems = [...items, newLot];
+      window.setTimeout(() => {
+        canvasRef.current?.fitToView(nextItems);
+      }, 50);
+      showToast('success', `Plotted "${payload.label}" (${formatArea(area)})`);
+    },
+    [addItem, items, setTool, showToast, updateItemCommit]
+  );
+
   // Global keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (bearingModal.open) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setBearingModal({ open: false, editingLot: null });
+        }
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const isEditingInput =
         target &&
@@ -167,6 +271,18 @@ export function App() {
         case '3':
           handleSelectTool('furniture-sofa');
           break;
+        case '4':
+          handleSelectTool('furniture-counter');
+          break;
+        case '5':
+          handleSelectTool('furniture-sink');
+          break;
+        case '6':
+          handleSelectTool('furniture-stove');
+          break;
+        case '7':
+          handleSelectTool('furniture-fridge');
+          break;
         case 'g':
           toggleSnap();
           break;
@@ -184,6 +300,7 @@ export function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    bearingModal.open,
     deleteItems,
     duplicateItems,
     handleSelectTool,
@@ -276,13 +393,20 @@ export function App() {
       />
 
       <main className="flex-1 flex min-h-0 overflow-hidden">
-        <LeftToolbar activeTool={state.activeTool} onSelectTool={handleSelectTool} />
+        <LeftToolbar
+          activeTool={state.activeTool}
+          pendingGeneratedBlock={pendingGeneratedBlock}
+          onSelectTool={handleSelectTool}
+          onOpenBearingPlotter={() => handleOpenBearingPlotter(null)}
+          onGenerateBlock={handleGenerateBlock}
+        />
 
         <div className="relative flex-1 flex min-w-0 min-h-0 overflow-hidden">
           <FloorPlanCanvas
             ref={canvasRef}
             items={items}
             activeTool={state.activeTool}
+            pendingGeneratedBlock={pendingGeneratedBlock}
             selectedIds={selectedIds}
             snapToGrid={state.snapToGrid}
             objectSnap={state.objectSnap}
@@ -349,8 +473,17 @@ export function App() {
           onToggleDimensions={toggleDimensions}
           onLoadSample={handleLoadSample}
           onClearPlan={handleNewBlank}
+          onOpenBearingPlotter={handleOpenBearingPlotter}
         />
       </main>
+
+      {bearingModal.open && (
+        <BearingPlotterModal
+          editingLot={bearingModal.editingLot}
+          onClose={() => setBearingModal({ open: false, editingLot: null })}
+          onPlotLot={handlePlotBearingLot}
+        />
+      )}
     </div>
   );
 }

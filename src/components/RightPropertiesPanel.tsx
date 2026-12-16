@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  Compass,
   Copy,
   FlipHorizontal2,
   FlipVertical2,
@@ -25,6 +26,7 @@ import {
   type WallItem,
   type WindowItem,
 } from '../types/floorplan';
+import { formatQuadrantBearing } from '../utils/bearings';
 import {
   computePolygonArea,
   computePolygonPerimeter,
@@ -56,6 +58,7 @@ interface RightPropertiesPanelProps {
   onToggleDimensions: () => void;
   onLoadSample: () => void;
   onClearPlan: () => void;
+  onOpenBearingPlotter: (editingLot?: LotBoundaryItem | null) => void;
 }
 
 interface NumberFieldProps {
@@ -143,6 +146,7 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
   onToggleDimensions,
   onLoadSample,
   onClearPlan,
+  onOpenBearingPlotter,
 }) => {
   const [nextCornerDist, setNextCornerDist] = useState(5);
   const [nextCornerAngle, setNextCornerAngle] = useState(0);
@@ -514,6 +518,15 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
               Quick Start
             </h3>
             <button
+              id="btn-inspector-open-tct"
+              type="button"
+              onClick={() => onOpenBearingPlotter(null)}
+              className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 transition-colors cursor-pointer"
+            >
+              <Compass className="w-3.5 h-3.5" />
+              <span>Plot Lot from Bearings (TCT)</span>
+            </button>
+            <button
               id="btn-load-sample"
               type="button"
               onClick={onLoadSample}
@@ -643,29 +656,41 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
           const perimeter = computePolygonPerimeter(lot.points);
           return (
             <>
-              <section className="grid grid-cols-2 gap-2">
-                <div className="rounded-lg border border-teal-200 bg-teal-50/70 p-2.5">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-teal-700">
-                    Lot Area
+              <section className="space-y-2">
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="rounded-lg border border-teal-200 bg-teal-50/70 p-2.5">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-teal-700">
+                      Lot Area
+                    </div>
+                    <div
+                      id="prop-lot-area"
+                      className="text-sm font-bold font-mono tabular-nums text-teal-950 mt-0.5"
+                    >
+                      {formatArea(area)}
+                    </div>
                   </div>
-                  <div
-                    id="prop-lot-area"
-                    className="text-sm font-bold font-mono tabular-nums text-teal-950 mt-0.5"
-                  >
-                    {formatArea(area)}
+                  <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-2.5">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                      Perimeter
+                    </div>
+                    <div
+                      id="prop-lot-perimeter"
+                      className="text-sm font-bold font-mono tabular-nums text-slate-900 mt-0.5"
+                    >
+                      {formatMeters(perimeter)}
+                    </div>
                   </div>
                 </div>
-                <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-2.5">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-                    Perimeter
-                  </div>
-                  <div
-                    id="prop-lot-perimeter"
-                    className="text-sm font-bold font-mono tabular-nums text-slate-900 mt-0.5"
-                  >
-                    {formatMeters(perimeter)}
-                  </div>
-                </div>
+
+                <button
+                  id="btn-edit-lot-bearings"
+                  type="button"
+                  onClick={() => onOpenBearingPlotter(lot)}
+                  className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 transition-colors cursor-pointer"
+                >
+                  <Compass className="w-3.5 h-3.5" />
+                  <span>Edit Bearings (TCT Table)</span>
+                </button>
               </section>
 
               <section className="space-y-2 pt-3 border-t border-slate-100">
@@ -684,7 +709,7 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
                   className="w-full rounded-md border border-slate-200 bg-slate-50/60 focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 px-2.5 py-1.5 text-xs font-medium text-slate-900 outline-none"
                 />
 
-                <div className="grid grid-cols-2 gap-2 pt-1">
+                <div className="grid grid-cols-2 gap-x-2 gap-y-1.5 pt-1">
                   <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
                     <input
                       type="checkbox"
@@ -702,6 +727,22 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
                   </label>
                   <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
                     <input
+                      id="prop-lot-show-bearings"
+                      type="checkbox"
+                      checked={Boolean(lot.showBearings)}
+                      onChange={() =>
+                        onUpdateItem(lot.id, (p) =>
+                          p.type === 'lot-boundary'
+                            ? { ...p, showBearings: !p.showBearings }
+                            : p
+                        )
+                      }
+                      className="h-3.5 w-3.5 accent-teal-700 rounded cursor-pointer"
+                    />
+                    <span>Bearings</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
                       type="checkbox"
                       checked={lot.showArea}
                       onChange={() =>
@@ -716,56 +757,58 @@ export const RightPropertiesPanel: React.FC<RightPropertiesPanelProps> = ({
                 </div>
               </section>
 
-              {/* Editable Boundary Edge Lengths */}
+              {/* Editable Boundary Edges with Quadrant Bearings */}
               <section className="space-y-2 pt-3 border-t border-slate-100">
                 <div className="flex items-center justify-between">
                   <h3 className="text-[10px] font-bold uppercase tracking-widest text-slate-400">
-                    Boundary Edges
+                    Boundary Lines &amp; Bearings
                   </h3>
                   <span className="text-[10px] font-mono text-slate-400">
                     {lot.points.length} sides
                   </span>
                 </div>
-                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
                   {lot.points.map((pt, idx) => {
                     const nextIdx = (idx + 1) % lot.points.length;
                     const next = lot.points[nextIdx];
                     const len = Math.hypot(next.x - pt.x, next.y - pt.y);
-                    const angle = getWallAngleDeg({
-                      x1: pt.x,
-                      y1: pt.y,
-                      x2: next.x,
-                      y2: next.y,
-                    });
+                    const bearing = formatQuadrantBearing(pt, next);
                     return (
                       <div
                         key={`edge-${idx}`}
-                        className="flex items-center gap-2 bg-slate-50/80 border border-slate-200/80 rounded-md px-2 py-1"
+                        className="flex flex-col gap-1 bg-slate-50/80 border border-slate-200/80 rounded-md px-2 py-1.5"
                       >
-                        <span className="text-[10px] font-mono font-semibold text-teal-700 w-11 shrink-0">
-                          P{idx + 1}→P{nextIdx + 1}
-                        </span>
-                        <input
-                          id={`prop-lot-edge-${idx}`}
-                          type="number"
-                          value={roundToPrecision(len, 2)}
-                          min={0.2}
-                          step={0.5}
-                          onChange={(e) => {
-                            const val = parseFloat(e.target.value);
-                            if (Number.isFinite(val) && val >= 0.2) {
-                              onUpdateItem(lot.id, (p) =>
-                                p.type === 'lot-boundary'
-                                  ? { ...p, points: updatePolygonEdgeLength(p.points, idx, val) }
-                                  : p
-                              );
-                            }
-                          }}
-                          className="w-full rounded border border-slate-200 bg-white px-1.5 py-0.5 text-xs font-mono tabular-nums text-slate-900 outline-none focus:border-blue-500"
-                        />
-                        <span className="text-[10px] font-mono text-slate-400 shrink-0 w-10 text-right">
-                          {Math.round(angle)}°
-                        </span>
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[10px] font-mono font-bold text-teal-700">
+                            {idx + 1}-{nextIdx + 1}
+                          </span>
+                          <span className="text-[10px] font-mono font-semibold text-slate-700 truncate">
+                            {bearing}
+                          </span>
+                        </div>
+                        <div className="relative flex items-center">
+                          <input
+                            id={`prop-lot-edge-${idx}`}
+                            type="number"
+                            value={roundToPrecision(len, 2)}
+                            min={0.2}
+                            step={0.5}
+                            onChange={(e) => {
+                              const val = parseFloat(e.target.value);
+                              if (Number.isFinite(val) && val >= 0.2) {
+                                onUpdateItem(lot.id, (p) =>
+                                  p.type === 'lot-boundary'
+                                    ? { ...p, points: updatePolygonEdgeLength(p.points, idx, val) }
+                                    : p
+                                );
+                              }
+                            }}
+                            className="w-full rounded border border-slate-200 bg-white pl-2 pr-6 py-0.5 text-xs font-mono tabular-nums text-slate-900 outline-none focus:border-blue-500"
+                          />
+                          <span className="absolute right-2 text-[10px] font-mono text-slate-400 pointer-events-none">
+                            m
+                          </span>
+                        </div>
                       </div>
                     );
                   })}
